@@ -1,0 +1,4 @@
+# Fast native linking on Windows using Rust's bundled LLVM LLD linker
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=lld-link"]

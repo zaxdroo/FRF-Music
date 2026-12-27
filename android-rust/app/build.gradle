@@ -1,0 +1,85 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'com.frf.music'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId 'com.frf.music'
+        minSdk = 26
+        targetSdk = 36
+        versionCode 42
+        versionName '7.0.0-rust'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        // Rust i18n.rs handles all 14 UI languages natively; drop ~80 unused AndroidX string locales.
+        resourceConfigurations += ['en']
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // Signed with the standard debug keystore so it installs cleanly over
+            // previous FRF Music builds and preserves app data.
+            signingConfig signingConfigs.debug
+            ndk {
+                abiFilters.addAll(
+                    (project.findProperty('abis') ?: 'arm64-v8a,armeabi-v7a')
+                        .toString()
+                        .split(',')
+                        .collect { it.trim() }
+                        .findAll { !it.isEmpty() }
+                )
+            }
+        }
+        debug {
+            ndk {
+                abiFilters.addAll(
+                    (project.findProperty('abis') ?: 'arm64-v8a,armeabi-v7a,x86_64')
+                        .toString()
+                        .split(',')
+                        .collect { it.trim() }
+                        .findAll { !it.isEmpty() }
+                )
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Compress .so libraries inside the APK (DEFLATE cuts APK size ~60% while keeping
+            // 16KB page-aligned ELF segments cleanly extracted on install across Android 8-16).
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                'META-INF/*.kotlin_module',
+                'META-INF/*.version',
+                'kotlin/**',
+                'DebugProbesKt.bin',
+            ]
+        }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+
+dependencies {
+    // Lean native AndroidX ONLY: zero WebView, zero Capacitor, zero ExoPlayer, zero Cronet.
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.media:media:1.7.0'
+    implementation 'androidx.core:core-splashscreen:1.2.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
+}

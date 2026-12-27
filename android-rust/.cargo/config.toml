@@ -1,0 +1,28 @@
+# Android link flags (API 26+). The NDK compiler and linker paths are set by
+# build-apk.ps1 from your own SDK, so no machine-specific paths live here.
+
+[target.aarch64-linux-android]
+rustflags = [
+  "-C", "force-unwind-tables=no",
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,--icf=all",
+  "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
+]
+
+[target.armv7-linux-androideabi]
+rustflags = [
+  "-C", "force-unwind-tables=no",
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,--icf=all",
+  "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+  "-C", "force-unwind-tables=no",
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,--gc-sections",
+  "-C", "link-arg=-Wl,--icf=all",
+  "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
+]

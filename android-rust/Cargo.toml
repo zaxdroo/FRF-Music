@@ -1,0 +1,61 @@
+[package]
+name = "frf-music-android"
+version = "7.0.0"
+description = "FRF Music pure-Rust Android player (egui OpenGL ES 3.0 GPU + AAudio + Symphonia)"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "frf_music_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+egui = { version = "0.34", default-features = false }
+bytemuck = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "fs", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "json", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3", "flac", "ogg", "vorbis", "wav", "alac"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+base64 = "0.22"
+flate2 = "1.1"
+ab_glyph = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+libc = "0.2"
+glow = "0.17"
+egui_glow = { version = "0.34", default-features = false }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.15"
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+
+[profile.dev]
+opt-level = 0
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.symphonia-core]
+opt-level = 2
+
+[profile.release.package.symphonia-codec-aac]
+opt-level = 2
+
+[profile.release.package.symphonia-format-isomp4]
+opt-level = 2
+
+[profile.release.package.ab_glyph]
+opt-level = 2

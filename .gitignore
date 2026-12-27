@@ -28,3 +28,11 @@ src-tauri/target
 *.njsproj
 *.sln
 *.sw?
+
+# Rust builds and local Android files
+target/
+android-rust/.gradle/
+android-rust/build/
+android-rust/app/build/
+android-rust/local.properties
+android-rust/app/src/main/jniLibs/

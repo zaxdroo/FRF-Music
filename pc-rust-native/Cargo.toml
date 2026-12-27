@@ -1,0 +1,68 @@
+[package]
+name = "frf-music-native"
+version = "0.1.0"
+description = "FRF Music native pure-Rust desktop player (no WebView2)"
+edition = "2021"
+rust-version = "1.77"
+
+[dependencies]
+egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard", "links"] }
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+softbuffer = "0.4"
+winit = "0.30"
+bytemuck = "1"
+tray-icon = "0.25"
+global-hotkey = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "fs", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.15"
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3", "flac", "ogg", "vorbis", "wav", "alac"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp", "gif"] }
+boa_engine = "0.20"
+base64 = "0.22"
+flate2 = "1.1"
+ab_glyph = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = [
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+] }
+
+# Fast iterative builds: optimize dependencies once (60fps software rendering + smooth audio),
+# while keeping our own crate incremental with zero PDB symbol generation overhead.
+[profile.dev]
+opt-level = 0
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+# Fast everyday release builds (~seconds incremental instead of 5-minute fat LTO).
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+strip = "debuginfo"
+
+# Final shipping build (maximum optimization & smallest binary):
+#   cargo build --profile dist
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+incremental = false
+strip = "symbols"

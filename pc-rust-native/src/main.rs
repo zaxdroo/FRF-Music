@@ -1,0 +1,314 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[path = "../../pc-rust/src/audio.rs"]
+mod audio;
+#[path = "../../pc-rust/src/mirrors.rs"]
+mod mirrors;
+#[path = "../../pc-rust/src/models.rs"]
+mod models;
+#[path = "../../pc-rust/src/storage.rs"]
+mod storage;
+
+mod cast;
+mod covers;
+mod device_sync;
+mod effects;
+mod i18n;
+mod icons;
+mod js_decipher;
+mod lyric_card;
+mod lyrics;
+mod native_downloads;
+mod native_player;
+mod playlist_share;
+mod sw_host;
+mod theme;
+mod ui;
+mod ui_modals;
+mod ui_widgets;
+mod win_integration;
+mod yt_native;
+
+use covers::CoverCache;
+use egui::{IconData, Vec2, ViewportBuilder};
+use global_hotkey::hotkey::{Code, HotKey};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use mirrors::DEFAULT_WEB_UA;
+use native_downloads::DownloadManager;
+use native_player::NativePlayer;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use storage::Store;
+use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon as TrayIcon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use ui::{FrfNativeApp, ShellCmd, GLOBAL_SHELL_QUEUE};
+use yt_native::YouTubeEngine;
+
+fn load_icons() -> (Option<IconData>, Option<TrayIcon>) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("icon.png"));
+            candidates.push(dir.join("..\\..\\..\\src-tauri\\icons\\icon.png"));
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src-tauri/icons/icon.png"));
+
+    for p in candidates {
+        if let Ok(img) = image::open(&p) {
+            let rgba = img.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            let raw = rgba.into_raw();
+            let egui_icon = Some(IconData {
+                rgba: raw.clone(),
+                width: w,
+                height: h,
+            });
+            let tray_icon = TrayIcon::from_rgba(raw, w, h).ok();
+            return (egui_icon, tray_icon);
+        }
+    }
+    (None, None)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let is_snapshot = args.get(1).map(|s| s.as_str()) == Some("--snapshot");
+    let startup_paths: Vec<PathBuf> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+
+    // Enforce single-instance guard & forward CLI paths to an already-running primary instance.
+    // Skipped for headless --snapshot invocations.
+    let _single_instance_guard = if is_snapshot {
+        None
+    } else {
+        match win_integration::try_acquire_single_instance(&startup_paths) {
+            win_integration::SingleInstanceResult::Primary(guard) => Some(guard),
+            win_integration::SingleInstanceResult::AlreadyRunning => return,
+        }
+    };
+
+    // Cap worker & blocking thread pools: a desktop audio player is I/O-bound and does not
+    // need many Tokio threads (cuts OS thread stacks & per-thread heap arenas significantly).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = rt.handle().clone();
+
+    let http_client = reqwest::Client::builder()
+        .user_agent(DEFAULT_WEB_UA)
+        .tcp_nodelay(true)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_max_idle_per_host(3)
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client");
+
+    let store = Store::load_default();
+    let youtube = YouTubeEngine::new(http_client.clone(), store.clone());
+    youtube.warmup(&handle);
+    let downloads = DownloadManager::new(http_client.clone(), store.clone(), youtube.clone());
+    let player = NativePlayer::start(
+        store,
+        youtube,
+        downloads,
+        http_client.clone(),
+        handle.clone(),
+    )
+    .expect("audio player initialization");
+
+    let covers = CoverCache::new_with_dir(http_client, handle, Some(player.store.data_dir.join("covers")));
+    let shell_queue = Arc::new(Mutex::new(VecDeque::<ShellCmd>::new()));
+    let _ = GLOBAL_SHELL_QUEUE.set(shell_queue.clone());
+    let home_picks = Arc::new(Mutex::new(Vec::new()));
+
+    if is_snapshot {
+        let out_path = args.get(2).map(|s| s.as_str()).unwrap_or("snapshot.png");
+        let tab = args.get(3).map(|s| s.as_str());
+        if let Err(err) = sw_host::render_snapshot_png(out_path, tab, move |egui_ctx| {
+            FrfNativeApp::new(egui_ctx, player, covers, shell_queue, home_picks)
+        }) {
+            eprintln!("Snapshot error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Wire single-instance IPC wake & Windows SMTC media transport controls to NativePlayer.
+    let p_ipc = player.clone();
+    win_integration::register_ipc_player_repaint(move || {
+        p_ipc.repaint();
+    });
+
+    win_integration::register_smtc_callbacks(win_integration::SmtcCallbacks {
+        play: {
+            let p = player.clone();
+            Arc::new(move || {
+                if !p.cached_snapshot().is_playing {
+                    p.toggle_play();
+                }
+            })
+        },
+        pause: {
+            let p = player.clone();
+            Arc::new(move || {
+                if p.cached_snapshot().is_playing {
+                    p.toggle_play();
+                }
+            })
+        },
+        stop: {
+            let p = player.clone();
+            Arc::new(move || p.stop_playback())
+        },
+        next: {
+            let p = player.clone();
+            Arc::new(move || p.next_track())
+        },
+        previous: {
+            let p = player.clone();
+            Arc::new(move || p.previous_track())
+        },
+        seek: {
+            let p = player.clone();
+            Arc::new(move |secs| p.seek_to(secs))
+        },
+    });
+
+    let (win_icon, tray_icon_img) = load_icons();
+
+    // System Tray setup
+    let tray_menu = Menu::new();
+    let play_pause_item = MenuItem::with_id("play_pause", "Play / Pause", true, None);
+    let next_item = MenuItem::with_id("next", "Next Track", true, None);
+    let prev_item = MenuItem::with_id("prev", "Previous Track", true, None);
+    let sep_item = PredefinedMenuItem::separator();
+    let show_item = MenuItem::with_id("show", "Show FRF Music", true, None);
+    let mini_item = MenuItem::with_id("mini", "Mini Player", true, None);
+    let quit_item = MenuItem::with_id("quit", "Quit FRF Music", true, None);
+    let _ = tray_menu.append_items(&[
+        &play_pause_item as &dyn IsMenuItem,
+        &next_item,
+        &prev_item,
+        &sep_item,
+        &show_item,
+        &mini_item,
+        &quit_item,
+    ]);
+
+    let q_menu = shell_queue.clone();
+    let p_menu = player.clone();
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        match ev.id.0.as_str() {
+            "play_pause" => {
+                p_menu.toggle_play();
+                return;
+            }
+            "next" => {
+                p_menu.next_track();
+                return;
+            }
+            "prev" => {
+                p_menu.previous_track();
+                return;
+            }
+            "show" => {
+                q_menu.lock().unwrap().push_back(ShellCmd::ShowMain);
+                win_integration::request_show_main_window();
+            }
+            "mini" => {
+                q_menu.lock().unwrap().push_back(ShellCmd::ToggleMini);
+                win_integration::request_wake_shell();
+            }
+            "quit" => {
+                q_menu.lock().unwrap().push_back(ShellCmd::Quit);
+                win_integration::request_force_quit();
+            }
+            _ => return,
+        }
+        p_menu.repaint();
+    }));
+
+    let q_tray = shell_queue.clone();
+    let p_tray = player.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = ev
+        {
+            q_tray.lock().unwrap().push_back(ShellCmd::ShowMain);
+            win_integration::request_show_main_window();
+            p_tray.repaint();
+        }
+    }));
+
+    let mut tray_builder = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("FRF Music");
+    if let Some(ico) = tray_icon_img {
+        tray_builder = tray_builder.with_icon(ico);
+    }
+    if let Ok(tray_icon) = tray_builder.build() {
+        win_integration::register_tray_icon(tray_icon);
+    }
+
+    // Global media keys
+    let hk_mgr = GlobalHotKeyManager::new().ok();
+    let hk_play = HotKey::new(None, Code::MediaPlayPause);
+    let hk_next = HotKey::new(None, Code::MediaTrackNext);
+    let hk_prev = HotKey::new(None, Code::MediaTrackPrevious);
+    let id_play = hk_play.id();
+    let id_next = hk_next.id();
+    let id_prev = hk_prev.id();
+    if let Some(ref mgr) = hk_mgr {
+        let _ = mgr.register(hk_play);
+        let _ = mgr.register(hk_next);
+        let _ = mgr.register(hk_prev);
+    }
+    let p_hk = player.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+        if ev.state != HotKeyState::Pressed {
+            return;
+        }
+        if ev.id == id_play {
+            p_hk.toggle_play();
+        } else if ev.id == id_next {
+            p_hk.next_track();
+        } else if ev.id == id_prev {
+            p_hk.previous_track();
+        }
+    }));
+
+    let mut viewport = ViewportBuilder::default()
+        .with_title("FRF Music")
+        // The app draws its own title bar so it matches the theme.
+        .with_decorations(false)
+        .with_inner_size(Vec2::new(1280.0, 800.0))
+        .with_min_inner_size(Vec2::new(940.0, 620.0));
+    if let Some(ico) = win_icon {
+        viewport = viewport.with_icon(Arc::new(ico));
+    }
+
+    let startup_audio = effects::collect_audio_files_recursive(&startup_paths);
+
+    if let Err(err) = sw_host::run_native_software(viewport, move |egui_ctx| {
+        let mut app = FrfNativeApp::new(egui_ctx, player, covers, shell_queue, home_picks);
+        app.queue_startup_paths(startup_audio);
+        app
+    }) {
+        eprintln!("FRF Music exited with error: {err}");
+        std::process::exit(1);
+    }
+}
