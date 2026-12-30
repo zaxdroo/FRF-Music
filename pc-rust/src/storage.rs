@@ -68,6 +68,105 @@ pub fn app_data_dir() -> PathBuf {
     dir
 }
 
+// The library file is the only copy of someone's songs, playlists and history.
+// It was written without being flushed to disk, so a crash or power cut could
+// leave it damaged, and a file that could not be read was treated as "no library
+// yet": the app started empty and saved that over it. Now every save is flushed
+// and keeps the previous one, each day's first good library is kept for a week,
+// and a file that cannot be read is set aside (never overwritten) and the newest
+// good copy is loaded instead.
+const PREV_NAME: &str = "library_state.prev.json";
+const BACKUP_DIR: &str = "backups";
+const DAILY_BACKUPS_KEPT: usize = 7;
+
+fn parse_library(raw: &[u8]) -> Option<PersistedData> {
+    serde_json::from_slice::<PersistedData>(raw).ok()
+}
+
+/// Daily copies, newest first.
+fn daily_backups(data_dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(data_dir.join(BACKUP_DIR))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let day = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix("library-")?
+                .strip_suffix(".json")?
+                .parse()
+                .ok()?;
+            Some((day, path))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn newest_good_copy(data_dir: &Path) -> Option<PersistedData> {
+    std::iter::once(data_dir.join(PREV_NAME))
+        .chain(daily_backups(data_dir))
+        .find_map(|p| parse_library(&std::fs::read(p).ok()?))
+}
+
+/// Writes and flushes to the disk itself, so the data is there after a power cut.
+fn write_flushed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Keeps today's first good library. An empty one never pushes a full one out.
+fn keep_daily_backup(data_dir: &Path, raw: &[u8], data: &PersistedData) {
+    if data.track_store.is_empty() && data.tracks.is_empty() && data.playlists.is_empty() {
+        return;
+    }
+    let dir = data_dir.join(BACKUP_DIR);
+    let today = dir.join(format!("library-{}.json", now_ms() / 86_400_000));
+    if today.exists() || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = today.with_extension("tmp");
+    if write_flushed(&tmp, raw).is_ok() && std::fs::rename(&tmp, &today).is_ok() {
+        for old in daily_backups(data_dir).into_iter().skip(DAILY_BACKUPS_KEPT) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// The library, and whether it is safe to save over the file.
+fn load_library(data_dir: &Path, path: &Path) -> (PersistedData, bool) {
+    // A virus scanner or another program can hold the file for a moment.
+    let mut read = std::fs::read(path);
+    for _ in 0..5 {
+        match &read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                read = std::fs::read(path);
+            }
+            _ => break,
+        }
+    }
+    match read {
+        Ok(raw) => {
+            if let Some(data) = parse_library(&raw) {
+                keep_daily_backup(data_dir, &raw, &data);
+                return (data, true);
+            }
+            let aside = data_dir.join(format!("library_state.unreadable-{}.json", now_ms()));
+            let moved = std::fs::rename(path, aside).is_ok();
+            (newest_good_copy(data_dir).unwrap_or_default(), moved)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (newest_good_copy(data_dir).unwrap_or_default(), true)
+        }
+        // Still there but unreadable: leave it alone.
+        Err(_) => (newest_good_copy(data_dir).unwrap_or_default(), false),
+    }
+}
+
 pub struct Store {
     path: PathBuf,
     pub downloads_dir: PathBuf,
@@ -75,6 +174,8 @@ pub struct Store {
     pub data: RwLock<PersistedData>,
     save_lock: Mutex<()>,
     save_pending: AtomicBool,
+    /// False when the file exists but could not be read: never write over it.
+    writable: bool,
 }
 
 impl Store {
@@ -84,11 +185,7 @@ impl Store {
         let _ = std::fs::create_dir_all(&downloads_dir);
         let path = data_dir.join("library_state.json");
 
-        let mut data = if let Ok(raw) = std::fs::read_to_string(&path) {
-            serde_json::from_str::<PersistedData>(&raw).unwrap_or_default()
-        } else {
-            PersistedData::default()
-        };
+        let (mut data, writable) = load_library(&data_dir, &path);
 
         // Prune offline records whose local file no longer exists on disk.
         let before = data.offline_files.len();
@@ -112,22 +209,36 @@ impl Store {
             data: RwLock::new(data),
             save_lock: Mutex::new(()),
             save_pending: AtomicBool::new(false),
+            writable,
         });
         store
     }
 
     pub fn save_now(&self) {
         let _io_guard = self.save_lock.lock().unwrap();
+        if !self.writable {
+            return;
+        }
         let snapshot = {
             let guard = self.data.read().unwrap();
             serde_json::to_vec_pretty(&*guard)
         };
         if let Ok(bytes) = snapshot {
             let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
+            if write_flushed(&tmp, &bytes).is_ok() {
+                // The save before this one stays beside it.
+                let _ = std::fs::rename(&self.path, self.data_dir.join(PREV_NAME));
                 let _ = std::fs::rename(&tmp, &self.path);
             }
         }
+    }
+
+    /// "Clear all data" removes the kept copies too.
+    #[allow(dead_code)]
+    pub fn delete_backups(&self) {
+        let _io_guard = self.save_lock.lock().unwrap();
+        let _ = std::fs::remove_file(self.data_dir.join(PREV_NAME));
+        let _ = std::fs::remove_dir_all(self.data_dir.join(BACKUP_DIR));
     }
 
     /// Coalesced non-blocking background save so track clicks & UI actions never stall on disk I/O.
@@ -213,4 +324,57 @@ fn clean_health_err(raw: &str) -> String {
     }
     let s = out.strip_prefix("Error: ").unwrap_or(&out);
     s.chars().take(140).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("frf-storage-{name}-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library_state.json");
+        (dir, path)
+    }
+
+    const GOOD: &str = r#"{"playlists":[{"id":"p1","name":"Mine"}]}"#;
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_the_previous_save_is_loaded() {
+        let (dir, path) = folder("damaged");
+        std::fs::write(&path, [0u8; 512]).unwrap(); // what a power cut leaves
+        std::fs::write(dir.join(PREV_NAME), GOOD).unwrap();
+        let (data, writable) = load_library(&dir, &path);
+        assert_eq!(data.playlists.len(), 1);
+        assert!(writable);
+        assert!(!path.exists());
+        let kept = std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.unwrap().file_name().to_string_lossy().starts_with("library_state.unreadable-")
+        });
+        assert!(kept);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_daily_copy_is_kept_and_used_when_the_file_is_gone() {
+        let (dir, path) = folder("daily");
+        std::fs::write(&path, GOOD).unwrap();
+        load_library(&dir, &path);
+        std::fs::remove_file(&path).unwrap();
+        let (data, writable) = load_library(&dir, &path);
+        assert_eq!(data.playlists.len(), 1);
+        assert!(writable);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_first_run_starts_empty_and_keeps_no_empty_backup() {
+        let (dir, path) = folder("first");
+        let (data, writable) = load_library(&dir, &path);
+        assert!(data.playlists.is_empty() && writable);
+        std::fs::write(&path, "{}").unwrap();
+        load_library(&dir, &path);
+        assert!(daily_backups(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

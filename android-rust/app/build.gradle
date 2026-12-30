@@ -10,8 +10,8 @@ android {
         applicationId 'com.frf.music'
         minSdk = 26
         targetSdk = 36
-        versionCode 42
-        versionName '7.0.0-rust'
+        versionCode 43
+        versionName '7.0.1-rust'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         // Rust i18n.rs handles all 14 UI languages natively; drop ~80 unused AndroidX string locales.
         resourceConfigurations += ['en']

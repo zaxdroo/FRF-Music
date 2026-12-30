@@ -429,7 +429,7 @@ impl AndroidPlayerExt for Arc<AndroidPlayer> {
         let fail_count = snap.health_events.len().saturating_sub(ok_count);
 
         let mut lines = vec![
-            "FRF Music Android (Pure-Rust v7.0.0) Playback Health Report".to_string(),
+            "FRF Music Android (Pure-Rust v7.0.1) Playback Health Report".to_string(),
             format!("RAM: {:.1} MB RSS / {:.1} MB VSS", tele.rss_mb, tele.vss_mb),
             format!(
                 "Audio Backend: {} @ {} Hz ({} / {})",

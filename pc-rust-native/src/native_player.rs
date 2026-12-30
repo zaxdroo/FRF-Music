@@ -3587,6 +3587,7 @@ impl NativePlayer {
             st.duration_override = None;
         }
         self.store.save_now();
+        self.store.delete_backups();
         self.sync_win_integration();
         self.repaint();
     }
