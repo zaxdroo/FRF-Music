@@ -2,3 +2,4 @@
 
 // Set by vite.config.ts: commit and build time.
 declare const __APP_BUILD__: string;
+declare const __APP_VERSION__: string;

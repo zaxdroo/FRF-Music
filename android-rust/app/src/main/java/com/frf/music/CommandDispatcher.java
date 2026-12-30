@@ -158,6 +158,12 @@ final class CommandDispatcher {
                 }
                 break;
 
+            case "install_apk":
+                if (activity != null) {
+                    activity.installApk(obj.optString("path", ""));
+                }
+                break;
+
             case "share_file":
                 if (activity != null) {
                     activity.shareFile(

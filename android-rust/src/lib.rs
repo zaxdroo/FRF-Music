@@ -14,6 +14,8 @@ pub mod mirrors;
 pub mod models;
 #[path = "../../pc-rust/src/storage.rs"]
 pub mod storage;
+#[path = "../../pc-rust/src/update.rs"]
+pub mod update;
 
 #[path = "../../pc-rust-native/src/cast.rs"]
 pub mod cast;

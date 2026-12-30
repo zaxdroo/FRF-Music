@@ -5,6 +5,7 @@ mod audio_proxy;
 mod cast;
 mod pc_extras;
 mod po_token;
+mod update;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -13,11 +14,17 @@ use tauri::{
 };
 
 fn main() {
+    // After an update: wait for the old app to close and remove its exe.
+    if let Ok(exe) = std::env::current_exe() {
+        update::finish_update(&exe, std::env::args().any(|a| a == "--after-update"));
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
         .plugin(pc_extras::media_keys_plugin())
         .manage(po_token::PotState::default())
         .invoke_handler(tauri::generate_handler![po_token::mint_po_token,
+            update::install_update,
             pc_extras::toggle_mini_player,
             pc_extras::show_main_window,
             cast::cast_lan_info,

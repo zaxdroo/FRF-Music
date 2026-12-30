@@ -8,6 +8,8 @@ mod mirrors;
 mod models;
 #[path = "../../pc-rust/src/storage.rs"]
 mod storage;
+#[path = "../../pc-rust/src/update.rs"]
+mod update;
 
 mod cast;
 mod covers;
@@ -81,6 +83,13 @@ fn main() {
         .filter(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .collect();
+
+    // After an update: wait for the old app to close and remove its exe.
+    if !is_snapshot {
+        if let Ok(exe) = std::env::current_exe() {
+            update::finish_update(&exe, args.iter().any(|a| a == "--after-update"));
+        }
+    }
 
     // Enforce single-instance guard & forward CLI paths to an already-running primary instance.
     // Skipped for headless --snapshot invocations.

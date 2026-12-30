@@ -200,6 +200,8 @@ pub struct SheetsState {
 
     // Clear all data confirm
     clear_confirm_open: bool,
+    updater: Option<Arc<crate::update::Updater>>,
+    update_install_asked: bool,
 
     // Long-press context sheet
     context_target: Option<ContextTarget>,
@@ -295,6 +297,8 @@ impl Default for SheetsState {
             lyrics_mgr_loading: Arc::new(AtomicBool::new(false)),
             lyrics_mgr_custom_buf: String::new(),
             clear_confirm_open: false,
+            updater: None,
+            update_install_asked: false,
             context_target: None,
             backup_pick_target: BackupPickTarget::LibraryBackup,
             backup_status: None,
@@ -629,6 +633,7 @@ impl MobileApp {
             || self.sheets.lyrics_mgr_track.is_some()
             || self.sheets.edit_track_id.is_some()
             || self.sheets.clear_confirm_open
+            || self.update_prompt_showing()
             || self.sheets.licenses_open
             || self.sheets.cast_open
             || self.sheets.alarm_open
@@ -666,6 +671,12 @@ impl MobileApp {
         }
         if self.sheets.edit_track_id.is_some() {
             self.sheets.edit_track_id = None;
+            return true;
+        }
+        if self.update_prompt_showing() {
+            if let Some(updater) = &self.sheets.updater {
+                updater.put_off();
+            }
             return true;
         }
         if self.sheets.clear_confirm_open {
@@ -1254,6 +1265,7 @@ impl MobileApp {
         self.draw_cast_sheet(ctx, snap, pal, insets, now_s);
         self.draw_licenses_sheet(ctx, pal, insets);
         self.draw_clear_all_confirm_sheet(ctx, pal, insets, now_s);
+        self.draw_update_sheet(ctx, pal, insets);
         self.draw_lyrics_manager_sheet(ctx, pal, insets, now_s);
         self.draw_lyric_card_sheet(ctx, pal, insets, now_s);
         self.draw_welcome_screen(ctx, snap, pal, insets);
@@ -6407,6 +6419,146 @@ impl MobileApp {
         self.sheets.sheet_drag_y = drag.1;
         if should_close {
             self.sheets.clear_confirm_open = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 17b. Update available
+    // -----------------------------------------------------------------------
+
+    fn update_prompt_showing(&self) -> bool {
+        !self.sheets.welcome_open
+            && self
+                .sheets
+                .updater
+                .as_ref()
+                .is_some_and(|u| !matches!(u.state(), crate::update::UpdateState::Idle))
+    }
+
+    /// GitHub is asked once per start.
+    fn draw_update_sheet(&mut self, ctx: &egui::Context, pal: &ThemePalette, insets: SafeAreaInsets) {
+        use crate::update::{UpdateState, Updater};
+        let player = self.player.clone();
+        let updater = self
+            .sheets
+            .updater
+            .get_or_insert_with(|| {
+                let repaint = player.clone();
+                Updater::start(
+                    &player.runtime,
+                    player.http.clone(),
+                    "-android.apk",
+                    env!("CARGO_PKG_VERSION"),
+                    move || repaint.repaint(),
+                )
+            })
+            .clone();
+        if self.sheets.welcome_open {
+            return;
+        }
+        let (release, percent, problem, file) = match updater.state() {
+            UpdateState::Idle => return,
+            UpdateState::Available(release) => (release, None, None, None),
+            UpdateState::Downloading { release, percent } => (release, Some(percent), None, None),
+            UpdateState::Failed { release, message } => (release, None, Some(message), None),
+            UpdateState::Ready { release, file } => {
+                (release, None, None, Some(file.to_string_lossy().into_owned()))
+            }
+        };
+        // Open the installer by itself once; the button asks again if it was closed.
+        if let Some(path) = &file {
+            if !self.sheets.update_install_asked {
+                self.sheets.update_install_asked = true;
+                self.platform.install_apk(path);
+            }
+        }
+
+        let mut start = false;
+        let mut install = false;
+        let subtitle = format!("FRF Music {}", release.version);
+        let mut drag = (self.sheets.sheet_drag_id.take(), self.sheets.sheet_drag_y);
+        let should_close = show_mobile_bottom_sheet(
+            ctx,
+            "update_sheet",
+            Some(Icon::Download),
+            "Update available",
+            Some(subtitle.as_str()),
+            0.46,
+            pal,
+            insets,
+            &mut drag,
+            |ui, close| {
+                let note = match (&problem, percent, &file) {
+                    (Some(message), _, _) => message.clone(),
+                    (None, Some(p), _) => format!("Downloading... {p}%"),
+                    (None, None, Some(_)) => {
+                        "Downloaded. Android may ask you to allow installs from FRF Music.".to_string()
+                    }
+                    (None, None, None) => format!(
+                        "You have {}. Your library and settings are kept.",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                };
+                ui.label(RichText::new(note).size(13.5).color(pal.text_secondary));
+                ui.add_space(16.0);
+                if let Some(p) = percent {
+                    ui.add(egui::ProgressBar::new(p as f32 / 100.0).fill(pal.highlight));
+                    return;
+                }
+                let w = ui.available_width();
+                let label = if file.is_some() {
+                    "Install"
+                } else if problem.is_some() {
+                    "Try again"
+                } else {
+                    "Update now"
+                };
+                let main = egui::Button::new(
+                    RichText::new(label).strong().size(15.0).color(pal.text_inverse),
+                )
+                .fill(pal.highlight)
+                .min_size(Vec2::new(w, 48.0))
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(main).clicked() {
+                    if file.is_some() {
+                        install = true;
+                    } else {
+                        start = true;
+                    }
+                }
+                ui.add_space(8.0);
+                let later = egui::Button::new(
+                    RichText::new("Later").strong().size(15.0).color(pal.text_primary),
+                )
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .min_size(Vec2::new(w, 46.0))
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(later).clicked() {
+                    *close = true;
+                }
+            },
+            None,
+        );
+        self.sheets.sheet_drag_id = drag.0;
+        self.sheets.sheet_drag_y = drag.1;
+        if install {
+            if let Some(path) = &file {
+                self.platform.install_apk(path);
+            }
+        }
+        if start {
+            self.sheets.update_install_asked = false;
+            let repaint = self.player.clone();
+            updater.begin_download(
+                &self.player.runtime,
+                release,
+                self.player.store.data_dir.join("updates"),
+                "FRF-Music-update.apk",
+                move || repaint.repaint(),
+            );
+        } else if should_close {
+            updater.put_off();
         }
     }
 

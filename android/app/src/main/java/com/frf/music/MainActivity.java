@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(BackgroundAudioPlugin.class);
         registerPlugin(AlarmPlugin.class);
         registerPlugin(CastPlugin.class);
+        registerPlugin(AppUpdatePlugin.class);
         super.onCreate(savedInstanceState);
         if (savedInstanceState == null) handleAlarmIntent(getIntent());
 

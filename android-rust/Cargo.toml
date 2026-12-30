@@ -1,6 +1,6 @@
 [package]
 name = "frf-music-android"
-version = "7.0.1"
+version = "7.0.2"
 description = "FRF Music pure-Rust Android player (egui OpenGL ES 3.0 GPU + AAudio + Symphonia)"
 edition = "2021"
 rust-version = "1.77"
@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 egui = { version = "0.34", default-features = false }
 bytemuck = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "fs", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }

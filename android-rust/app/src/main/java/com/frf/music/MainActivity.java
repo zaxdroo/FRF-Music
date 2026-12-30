@@ -430,6 +430,25 @@ public class MainActivity extends AppCompatActivity {
         shareFile(path, guessImageMime(path), title);
     }
 
+    // Hands a downloaded update to Android's installer. The first time, Android
+    // asks to allow installs from this app; it only accepts an APK signed with
+    // the same key as the installed one.
+    void installApk(String path) {
+        runOnUiThread(() -> {
+            try {
+                File f = new File(path);
+                if (!f.exists()) return;
+                Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", f);
+                Intent view = new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(uri, "application/vnd.android.package-archive");
+                view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(view);
+            } catch (Throwable t) {
+                Log.w(TAG, "installApk failed", t);
+            }
+        });
+    }
+
     void shareFile(String path, String mime, String title) {
         runOnUiThread(() -> {
             try {

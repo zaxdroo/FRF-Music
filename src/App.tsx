@@ -5,6 +5,7 @@ import { DesktopFrame } from './components/DesktopFrame';
 import { AlarmHost } from './components/AlarmHost';
 import { WelcomeScreen, shouldShowWelcome } from './components/WelcomeScreen';
 import { useI18n } from './i18n';
+import { UpdatePrompt } from './components/UpdatePrompt';
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(
@@ -32,6 +33,7 @@ export function App() {
       <AlarmHost />
       {isDesktop ? <DesktopFrame /> : <AndroidFrame />}
       {showWelcome && <WelcomeScreen onDone={() => setShowWelcome(false)} />}
+      {!showWelcome && <UpdatePrompt />}
     </AudioProvider>
   );
 }

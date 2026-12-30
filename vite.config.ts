@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { execSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 
 // Identifies the exact build (commit and time) so "which version is on my phone?"
 // has a real answer: it shows in Settings > App Info and in the playback report.
@@ -14,11 +15,16 @@ function gitShort(): string {
 }
 const BUILD_ID = `${gitShort()} \u00b7 ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`
 
+// The release's version, for the in-app update check. It lives in one place,
+// the Android build file's versionName ("1.8.7-q42").
+const APP_VERSION = /versionName "(\d+\.\d+\.\d+)/.exec(readFileSync('android/app/build.gradle', 'utf8'))?.[1] || '0.0.0'
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: {
     __APP_BUILD__: JSON.stringify(BUILD_ID),
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
   },
   server: {
     host: 'localhost',

@@ -768,6 +768,14 @@ impl PlatformBridge {
         }));
     }
 
+    /// Hands a downloaded update to Android's installer.
+    pub fn install_apk(&self, path: &str) {
+        self.push_cmd(json!({
+            "cmd": "install_apk",
+            "path": path,
+        }));
+    }
+
     pub fn open_url(&self, url: &str) {
         self.push_cmd(json!({
             "cmd": "open_url",

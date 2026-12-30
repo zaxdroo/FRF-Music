@@ -65,6 +65,7 @@ pub struct ExtraModalsState {
     pub import_running: Arc<AtomicBool>,
 
     pub clear_confirm_open: bool,
+    pub updater: Option<Arc<crate::update::Updater>>,
     pub health_test_result: Arc<Mutex<Option<String>>>,
     pub health_copied_until: f64,
 
@@ -145,6 +146,7 @@ impl Default for ExtraModalsState {
             import_progress: Arc::new(Mutex::new((0, 0, 0))),
             import_running: Arc::new(AtomicBool::new(false)),
             clear_confirm_open: false,
+            updater: None,
             health_test_result: Arc::new(Mutex::new(None)),
             health_copied_until: 0.0,
             licenses_open: false,
@@ -401,6 +403,7 @@ impl FrfNativeApp {
         self.draw_multi_import_modal(ctx, pal, now_s);
         self.draw_clear_data_modal(ctx, pal, now_s);
         self.draw_licenses_modal(ctx, pal);
+        self.draw_update_modal(ctx, pal);
         self.draw_cast_modal(ctx, snap, pal, now_s);
         self.draw_import_songs_modal(ctx, pal, now_s);
         self.draw_alarm_ringing_modal(ctx, pal);
@@ -1887,6 +1890,119 @@ impl FrfNativeApp {
             self.import_playlist_open = false;
             self.extra.import_parsed = None;
             *self.import_status.lock().unwrap() = None;
+        }
+    }
+
+    /// "Update available": GitHub is asked once per start.
+    fn draw_update_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        use crate::update::{UpdateState, Updater};
+        let player = self.player.clone();
+        let updater = self
+            .extra
+            .updater
+            .get_or_insert_with(|| {
+                let repaint = player.clone();
+                Updater::start(
+                    &player.runtime,
+                    player.http.clone(),
+                    "-windows.exe",
+                    env!("CARGO_PKG_VERSION"),
+                    move || repaint.repaint(),
+                )
+            })
+            .clone();
+        if self.extra.welcome_open {
+            return;
+        }
+        let (release, percent, problem) = match updater.state() {
+            UpdateState::Idle => return,
+            UpdateState::Available(release) => (release, None, None),
+            UpdateState::Downloading { release, percent } => (release, Some(percent), None),
+            UpdateState::Failed { release, message } => (release, None, Some(message)),
+            UpdateState::Ready { release, file } => {
+                self.install_update(&updater, release, &file);
+                return;
+            }
+        };
+
+        let mut start = false;
+        let subtitle = format!("FRF Music {}", release.version);
+        let should_close = show_modal_dialog(
+            ctx,
+            "update_modal",
+            Some(Icon::Download),
+            "Update available",
+            Some(subtitle.as_str()),
+            420.0,
+            260.0,
+            pal,
+            |ui, close| {
+                let note = match (&problem, percent) {
+                    (Some(message), _) => message.clone(),
+                    (None, Some(p)) => format!("Downloading... {p}%. The app restarts when it is done."),
+                    (None, None) => format!(
+                        "You have {}. Your library and settings are kept.",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                };
+                ui.label(RichText::new(note).size(13.0).color(pal.text_secondary));
+                ui.add_space(16.0);
+                if let Some(p) = percent {
+                    ui.add(egui::ProgressBar::new(p as f32 / 100.0).fill(pal.highlight));
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    let label = if problem.is_some() { "Try again" } else { "Update now" };
+                    if pill_btn(ui, label, true, pal).clicked() {
+                        start = true;
+                    }
+                    if problem.is_some() && pill_btn(ui, "Downloads page", false, pal).clicked() {
+                        let _ = std::process::Command::new("explorer")
+                            .arg("https://github.com/zaxslikesu456-ship-it/FRF-Music/releases")
+                            .spawn();
+                    }
+                    if pill_btn(ui, "Later", false, pal).clicked() {
+                        *close = true;
+                    }
+                });
+            },
+        );
+        if start {
+            let repaint = self.player.clone();
+            updater.begin_download(
+                &self.player.runtime,
+                release,
+                self.player.store.data_dir.join("updates"),
+                "FRF-Music-update.exe",
+                move || repaint.repaint(),
+            );
+        } else if should_close {
+            updater.put_off();
+        }
+    }
+
+    /// Puts the downloaded exe in this one's place and starts it.
+    fn install_update(
+        &self,
+        updater: &crate::update::Updater,
+        release: crate::update::Release,
+        file: &std::path::Path,
+    ) {
+        let result = std::env::current_exe().and_then(|exe| {
+            crate::update::replace_exe(file, &exe)?;
+            self.player.store.save_now();
+            std::process::Command::new(&exe).arg("--after-update").spawn()?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                crate::win_integration::clear_tray_icon();
+                std::process::exit(0);
+            }
+            Err(e) => updater.fail(
+                release,
+                format!("Could not replace the app ({e}). Get it from the downloads page."),
+            ),
         }
     }
 
