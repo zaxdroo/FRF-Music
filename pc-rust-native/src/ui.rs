@@ -8770,7 +8770,7 @@ impl FrfNativeApp {
                     ui.label(RichText::new("Copyright © 2026 zaxs. Free software under GNU GPL v3.").size(12.5).color(pal.text_secondary));
                     ui.add(egui::Hyperlink::from_label_and_url(
                         "Source code",
-                        "https://github.com/zaxslikesu456-ship-it/FRF-Music",
+                        "https://github.com/zaxdroo/FRF-Music",
                     ));
                 });
                 ui.add_space(14.0);

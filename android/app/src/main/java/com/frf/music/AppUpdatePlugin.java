@@ -25,7 +25,7 @@ import java.security.MessageDigest;
 public class AppUpdatePlugin extends Plugin {
 
     private static final String DOWNLOAD_PREFIX =
-            "https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/download/";
+            "https://github.com/zaxdroo/FRF-Music/releases/download/";
 
     @PluginMethod
     public void install(PluginCall call) {

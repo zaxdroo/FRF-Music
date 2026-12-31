@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RELEASES_API: &str =
-    "https://api.github.com/repos/zaxslikesu456-ship-it/FRF-Music/releases?per_page=30";
+    "https://api.github.com/repos/zaxdroo/FRF-Music/releases?per_page=30";
 /// Downloads are only ever taken from this project's own releases.
 const DOWNLOAD_PREFIX: &str =
-    "https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/download/";
+    "https://github.com/zaxdroo/FRF-Music/releases/download/";
 /// Releases of this edition. The main app's releases are not offered here.
 const TAG_PREFIX: &str = "rust-v";
 

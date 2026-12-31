@@ -567,7 +567,7 @@ Full-screen overlay (`z-40`, `bg: pal.primary` + album-art multi-stop backdrop +
    - **Touch Gestures & Tips** list (MiniPlayer swipe left/right skip, swipe up expand, swipe down stop; NowPlaying drag down minimize, horizontal swipe switch view, double-tap art to like; Lyrics tap line to seek, long-press for Lyric Card; Queue/Playlist drag handle `⋮⋮` to reorder; Long-press tracks/playlists for options).
 8. **App Info**:
    - `"FRF Music"` • `"Version 7.0 • Pure-Rust Native Android Edition"`.
-   - Engine & offline explanation + GPL v3 notice (`Copyright © 2026 zaxs. Free software under GNU GPL v3.`) + `Source code` link (`open_url("https://github.com/zaxslikesu456-ship-it/FRF-Music")`).
+   - Engine & offline explanation + GPL v3 notice (`Copyright © 2026 zaxs. Free software under GNU GPL v3.`) + `Source code` link (`open_url("https://github.com/zaxdroo/FRF-Music")`).
    - Tool cards: `Open-source licenses` → `LicensesSheet`, `Welcome guide` → `WelcomeScreen`, `Playback health` → `PlaybackHealthSheet`.
 
 ### 6.3 Mobile Bottom Sheet Container Spec

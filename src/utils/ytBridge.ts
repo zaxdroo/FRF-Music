@@ -5,7 +5,7 @@ import { Capacitor } from '@capacitor/core';
 // embed restrictions fail with error 150. This page lives on GitHub Pages, so
 // YouTube sees a normal HTTPS referer and playback matches Android/PC.
 export const YT_BRIDGE_URL =
-  'https://zaxslikesu456-ship-it.github.io/FRF-Music/yt-bridge.html';
+  'https://zaxdroo.github.io/FRF-Music/yt-bridge.html';
 
 const BRIDGE_ORIGIN = new URL(YT_BRIDGE_URL).origin;
 const READY_TIMEOUT_MS = 8000;

@@ -1958,7 +1958,7 @@ impl FrfNativeApp {
                     }
                     if problem.is_some() && pill_btn(ui, "Downloads page", false, pal).clicked() {
                         let _ = std::process::Command::new("explorer")
-                            .arg("https://github.com/zaxslikesu456-ship-it/FRF-Music/releases")
+                            .arg("https://github.com/zaxdroo/FRF-Music/releases")
                             .spawn();
                     }
                     if pill_btn(ui, "Later", false, pal).clicked() {

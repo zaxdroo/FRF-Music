@@ -7,7 +7,7 @@ A free, ad-free music player for **Android** and **Windows** that streams from Y
   <img src="docs/screenshots/03-player.jpg" alt="FRF Music on Android" width="25%">
 </p>
 
-**Download:** [latest release](https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/latest) (Android APK and Windows EXE)
+**Download:** [latest release](https://github.com/zaxdroo/FRF-Music/releases/latest) (Android APK and Windows EXE)
 
 ## Features
 

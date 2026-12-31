@@ -2036,7 +2036,7 @@ impl MobileApp {
                 ui.add_space(8.0);
                 if pill_btn(ui, "Source code (GitHub)", false, pal).clicked() {
                     self.platform
-                        .open_url("https://github.com/zaxslikesu456-ship-it/FRF-Music");
+                        .open_url("https://github.com/zaxdroo/FRF-Music");
                     self.platform.haptic("tick");
                 }
 

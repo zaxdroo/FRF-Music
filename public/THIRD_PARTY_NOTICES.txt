@@ -6,7 +6,7 @@ terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later
 version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY. See the LICENSE file for details. Source code:
-https://github.com/zaxslikesu456-ship-it/FRF-Music
+https://github.com/zaxdroo/FRF-Music
 
 FRF Music is not affiliated with YouTube or Google.
 

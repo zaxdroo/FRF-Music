@@ -1039,7 +1039,7 @@ export const SettingsView: React.FC = () => {
                       <p className="text-sm text-app-secondary pt-3">
                         Copyright © 2026 zaxs. FRF Music is free software under the GNU GPL v3.{' '}
                         <a
-                          href="https://github.com/zaxslikesu456-ship-it/FRF-Music"
+                          href="https://github.com/zaxdroo/FRF-Music"
                           target="_blank"
                           rel="noreferrer"
                           className="underline text-app-primary"

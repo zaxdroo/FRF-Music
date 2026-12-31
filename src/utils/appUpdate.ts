@@ -5,8 +5,8 @@
 // Downloads are checked against the checksum GitHub publishes, natively.
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-const LATEST_API = 'https://api.github.com/repos/zaxslikesu456-ship-it/FRF-Music/releases/latest';
-export const RELEASE_PAGE = 'https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/latest';
+const LATEST_API = 'https://api.github.com/repos/zaxdroo/FRF-Music/releases/latest';
+export const RELEASE_PAGE = 'https://github.com/zaxdroo/FRF-Music/releases/latest';
 
 export type UpdatePlatform = 'android' | 'windows' | 'ios';
 
