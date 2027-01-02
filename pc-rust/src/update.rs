@@ -5,12 +5,13 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RELEASES_API: &str =
     "https://api.github.com/repos/zaxdroo/FRF-Music/releases?per_page=30";
+/// How often the app checks GitHub for a newer release while open.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Downloads are only ever taken from this project's own releases (both current and renamed owner).
 const DOWNLOAD_PREFIXES: &[&str] = &[
     "https://github.com/zaxdroo/FRF-Music/releases/download/",
@@ -184,11 +185,24 @@ pub fn finish_update(exe: &Path, just_updated: bool) {
 /// The update prompt's state, shared with the download running behind it.
 pub struct Updater {
     state: Mutex<UpdateState>,
-    put_off: AtomicBool,
+    put_off_version: Mutex<Option<String>>,
+}
+
+fn should_apply_discovered_release(current: &UpdateState, found: &Release) -> bool {
+    let Some(found_v) = parse_version(&found.version) else {
+        return false;
+    };
+    match current {
+        UpdateState::Idle => true,
+        UpdateState::Available(r) | UpdateState::Failed { release: r, .. } => {
+            parse_version(&r.version).is_some_and(|cur_v| found_v > cur_v)
+        }
+        UpdateState::Downloading { .. } | UpdateState::Ready { .. } => false,
+    }
 }
 
 impl Updater {
-    /// Checks once, in the background.
+    /// Checks on startup and every 30 minutes in the background.
     pub fn start(
         runtime: &tokio::runtime::Handle,
         client: reqwest::Client,
@@ -198,33 +212,69 @@ impl Updater {
     ) -> Arc<Self> {
         let updater = Arc::new(Self {
             state: Mutex::new(UpdateState::Idle),
-            put_off: AtomicBool::new(false),
+            put_off_version: Mutex::new(None),
         });
         let shared = updater.clone();
         runtime.spawn(async move {
-            // Offline or GitHub busy: say nothing, the next start asks again.
-            if let Ok(Some(release)) = latest(&client, suffix, current).await {
-                shared.set(UpdateState::Available(release));
-                repaint();
+            loop {
+                // Offline or GitHub busy: say nothing, the next 30-minute check asks again.
+                if let Ok(Some(release)) = latest(&client, suffix, current).await {
+                    let changed = {
+                        let mut st = shared.state.lock().unwrap();
+                        if should_apply_discovered_release(&st, &release) {
+                            let mut dismissed = shared.put_off_version.lock().unwrap();
+                            if dismissed.as_deref() != Some(release.version.as_str()) {
+                                *dismissed = None;
+                                *st = UpdateState::Available(release);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        repaint();
+                    }
+                }
+                tokio::time::sleep(CHECK_INTERVAL).await;
             }
         });
         updater
     }
 
     pub fn state(&self) -> UpdateState {
-        if self.put_off.load(Ordering::Relaxed) {
-            return UpdateState::Idle;
+        let st = self.state.lock().unwrap().clone();
+        let dismissed = self.put_off_version.lock().unwrap();
+        match &st {
+            UpdateState::Available(r) | UpdateState::Failed { release: r, .. }
+                if dismissed.as_deref() == Some(r.version.as_str()) =>
+            {
+                UpdateState::Idle
+            }
+            _ => st,
         }
-        self.state.lock().unwrap().clone()
     }
 
     fn set(&self, state: UpdateState) {
         *self.state.lock().unwrap() = state;
     }
 
-    /// "Later": nothing more until the next start.
+    /// "Later": hides this version until a newer one appears or the app restarts.
     pub fn put_off(&self) {
-        self.put_off.store(true, Ordering::Relaxed);
+        let ver = {
+            let st = self.state.lock().unwrap();
+            match &*st {
+                UpdateState::Available(r) | UpdateState::Failed { release: r, .. } => {
+                    Some(r.version.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(v) = ver {
+            *self.put_off_version.lock().unwrap() = Some(v);
+        }
     }
 
     pub fn fail(&self, release: Release, message: String) {
@@ -290,6 +340,35 @@ mod tests {
         assert_eq!(found.version, "7.1.0");
         assert_eq!(found.sha256, "ab12");
         assert!(pick_release(&list, "-windows.exe", "7.1.0").is_none());
+    }
+
+    #[test]
+    fn periodic_check_interval_is_30_minutes_and_newer_release_replaces_dismissed() {
+        assert_eq!(CHECK_INTERVAL, Duration::from_secs(1800));
+        let r1 = Release {
+            version: "7.0.5".into(),
+            url: "https://github.com/zaxdroo/FRF-Music/releases/download/rust-v7.0.5/a.exe".into(),
+            sha256: "aa".into(),
+            size: 10,
+        };
+        let r2 = Release {
+            version: "7.0.6".into(),
+            url: "https://github.com/zaxdroo/FRF-Music/releases/download/rust-v7.0.6/a.exe".into(),
+            sha256: "bb".into(),
+            size: 10,
+        };
+        let updater = Updater {
+            state: Mutex::new(UpdateState::Available(r1.clone())),
+            put_off_version: Mutex::new(None),
+        };
+        updater.put_off();
+        assert!(matches!(updater.state(), UpdateState::Idle));
+        assert!(!should_apply_discovered_release(&UpdateState::Available(r1.clone()), &r1));
+        assert!(should_apply_discovered_release(&UpdateState::Available(r1.clone()), &r2));
+        assert!(!should_apply_discovered_release(
+            &UpdateState::Downloading { release: r1, percent: 40 },
+            &r2,
+        ));
     }
 
     #[test]

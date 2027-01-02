@@ -1394,12 +1394,12 @@ impl NativePlayer {
     pub fn next_up_track(&self) -> Option<Track> {
         let offline = self.offline_only();
         let st = self.state.lock().unwrap();
-        if st.queue.is_empty() || st.is_shuffle || st.repeat_mode == RepeatMode::One {
+        if st.queue.is_empty() || st.repeat_mode == RepeatMode::One {
             return None;
         }
         let len = st.queue.len();
         if offline {
-            let max_steps = if st.repeat_mode == RepeatMode::All {
+            let max_steps = if st.repeat_mode == RepeatMode::All && !st.is_shuffle {
                 len
             } else {
                 len.saturating_sub(st.queue_index + 1)
@@ -1414,7 +1414,7 @@ impl NativePlayer {
         }
         if st.queue_index + 1 < len {
             Some(st.queue[st.queue_index + 1].clone())
-        } else if st.repeat_mode == RepeatMode::All && len > 1 {
+        } else if st.repeat_mode == RepeatMode::All && !st.is_shuffle && len > 1 {
             Some(st.queue[0].clone())
         } else {
             None
@@ -1476,12 +1476,12 @@ impl NativePlayer {
             }
             return Some(cur);
         }
-        if !auto_next || st.is_shuffle || st.queue.is_empty() {
+        if !auto_next || st.queue.is_empty() {
             return None;
         }
         let len = st.queue.len();
         if offline {
-            let max_steps = if st.repeat_mode == RepeatMode::All {
+            let max_steps = if st.repeat_mode == RepeatMode::All && !st.is_shuffle {
                 len
             } else {
                 len.saturating_sub(st.queue_index + 1)
@@ -1496,7 +1496,7 @@ impl NativePlayer {
         }
         if st.queue_index + 1 < len {
             Some(st.queue[st.queue_index + 1].clone())
-        } else if st.repeat_mode == RepeatMode::All {
+        } else if st.repeat_mode == RepeatMode::All && !st.is_shuffle {
             Some(st.queue[0].clone())
         } else {
             None
@@ -1745,20 +1745,76 @@ impl NativePlayer {
     }
 
     pub fn play_queue(self: &Arc<Self>, list: Vec<Track>, start_index: usize) {
+        self.play_queue_inner(list, start_index, true, true);
+    }
+
+    pub fn play_queue_index(self: &Arc<Self>, idx: usize) {
+        let chosen = {
+            let mut st = self.state.lock().unwrap();
+            if idx >= st.queue.len() {
+                return;
+            }
+            let chosen = st.queue[idx].clone();
+            st.queue_index = idx;
+            st.current_track = Some(chosen.clone());
+            st.duration_override = None;
+            st.is_playing = true;
+            st.is_resolving = true;
+            st.retried_track_id = None;
+            chosen
+        };
+        let started = self.start_playback_for(chosen.clone(), 0.0, true);
+        if started {
+            self.record_play_stats(&chosen);
+        }
+        self.persist_session_async();
+        self.repaint();
+    }
+
+    pub fn play_shuffled(self: &Arc<Self>, mut list: Vec<Track>) {
         if list.is_empty() {
             return;
         }
-        let idx = start_index.min(list.len() - 1);
-        let chosen = list[idx].clone();
+        let seed = next_shuffle_seed(list.len());
+        shuffle_slice_seeded(&mut list, seed);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.is_shuffle = true;
+            st.is_smart_shuffle = false;
+            st.smart_suggested_ids.clear();
+        }
+        self.play_queue_inner(list, 0, false, false);
+    }
+
+    fn play_queue_inner(
+        self: &Arc<Self>,
+        list: Vec<Track>,
+        start_index: usize,
+        reshuffle_if_on: bool,
+        inject_smart: bool,
+    ) {
+        if list.is_empty() {
+            return;
+        }
         {
             let mut d = self.store.data.write().unwrap();
             for t in &list {
                 d.track_store.insert(t.id.clone(), t.clone());
             }
         }
-        {
+        let seed = next_shuffle_seed(list.len());
+        let (chosen, do_inject_smart) = {
             let mut st = self.state.lock().unwrap();
-            st.queue = list;
+            let (queue, idx) = if reshuffle_if_on {
+                prepare_queue_for_play(list, start_index, st.is_shuffle, seed)
+            } else {
+                let i = start_index.min(list.len() - 1);
+                (list, i)
+            };
+            let chosen = queue[idx].clone();
+            let do_inject =
+                inject_smart && st.is_smart_shuffle && (queue.len() > 1 || !reshuffle_if_on);
+            st.queue = queue;
             st.queue_index = idx;
             st.current_track = Some(chosen.clone());
             st.duration_override = None;
@@ -1766,7 +1822,8 @@ impl NativePlayer {
             st.is_resolving = true;
             st.retried_track_id = None;
             st.smart_suggested_ids.clear();
-        }
+            (chosen, do_inject)
+        };
         self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed);
         // Start playback FIRST (t = 0ms) before stats/session persistence!
         let started = self.start_playback_for(chosen.clone(), 0.0, true);
@@ -1775,6 +1832,9 @@ impl NativePlayer {
         }
         self.persist_session_async();
         self.repaint();
+        if do_inject_smart {
+            self.inject_smart_suggestions_into_queue();
+        }
     }
 
     fn start_playback_for(
@@ -2144,7 +2204,7 @@ impl NativePlayer {
             } else if st.repeat_mode == RepeatMode::All {
                 if st.is_shuffle && len > 1 {
                     let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
-                    let seed = now_ms() ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let seed = next_shuffle_seed(len);
                     shuffle_slice_seeded(&mut st.queue, seed);
                     if let Some(cid) = cur_id {
                         if st.queue[0].id == cid && len > 1 {
@@ -2358,7 +2418,8 @@ impl NativePlayer {
             st.is_shuffle = !st.is_shuffle;
             if st.is_shuffle {
                 let qi = st.queue_index;
-                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+                let len = st.queue.len();
+                shuffle_upcoming_queue(&mut st.queue, qi, next_shuffle_seed(len));
             } else {
                 st.is_smart_shuffle = false;
                 remove_smart_suggested_from_queue(&mut st);
@@ -2384,12 +2445,14 @@ impl NativePlayer {
                 st.is_shuffle = true;
                 st.is_smart_shuffle = false;
                 let qi = st.queue_index;
-                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+                let len = st.queue.len();
+                shuffle_upcoming_queue(&mut st.queue, qi, next_shuffle_seed(len));
                 NextAction::Shuffle
             } else if !st.is_smart_shuffle {
                 st.is_smart_shuffle = true;
                 let qi = st.queue_index;
-                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+                let len = st.queue.len();
+                shuffle_upcoming_queue(&mut st.queue, qi, next_shuffle_seed(len));
                 NextAction::Smart
             } else {
                 st.is_shuffle = false;
@@ -2422,8 +2485,7 @@ impl NativePlayer {
         if list.is_empty() {
             return;
         }
-        let seed = now_ms()
-            ^ self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x517C_C1B7_2722_0A95);
+        let seed = next_shuffle_seed(list.len());
         shuffle_slice_seeded(&mut list, seed);
         {
             let mut st = self.state.lock().unwrap();
@@ -2431,8 +2493,7 @@ impl NativePlayer {
             st.is_smart_shuffle = true;
             st.smart_suggested_ids.clear();
         }
-        self.play_queue(list, 0);
-        self.inject_smart_suggestions_into_queue();
+        self.play_queue_inner(list, 0, false, true);
     }
 
     /// Fetches up to 3 seeds' worth of similar songs from YouTube Music and interleaves them
@@ -5672,6 +5733,43 @@ mod tests {
     }
 
     #[test]
+    fn prepare_queue_for_play_respects_shuffle_and_keeps_selected_track_first() {
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: format!("Artist {id}"),
+            album: String::new(),
+            duration: 180.0,
+            url: String::new(),
+            cover_url: None,
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(id.into()),
+            genre: None,
+            added_at: 0,
+        };
+        let list: Vec<Track> = (0..10).map(|i| mk(&format!("t{i}"))).collect();
+
+        let (ordered, oi) = prepare_queue_for_play(list.clone(), 9, false, 123);
+        assert_eq!(oi, 9);
+        assert_eq!(
+            ordered.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9"]
+        );
+
+        let (shuffled, si) = prepare_queue_for_play(list.clone(), 9, true, 123);
+        assert_eq!(si, 0);
+        assert_eq!(shuffled[0].id, "t9");
+        let uniq: HashSet<&str> = shuffled.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(uniq.len(), 10);
+        let tail_ids: Vec<&str> = shuffled[1..].iter().map(|t| t.id.as_str()).collect();
+        assert_ne!(
+            tail_ids,
+            vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]
+        );
+    }
+
+    #[test]
     fn extract_url_expire_and_upsert_imported_playlist_dedupe() {
         assert_eq!(
             extract_url_expire_ms(
@@ -6382,6 +6480,31 @@ pub fn step_ab_loop(
         }
         Some((tid, _, Some(_))) if tid == track_id => None,
         _ => Some((track_id.to_string(), pos_sec, None)),
+    }
+}
+
+fn next_shuffle_seed(len: usize) -> u64 {
+    static SHUFFLE_NONCE: AtomicU64 = AtomicU64::new(1);
+    let nonce = SHUFFLE_NONCE.fetch_add(1, Ordering::Relaxed);
+    now_ms()
+        ^ nonce.wrapping_mul(0x517C_C1B7_2722_0A95)
+        ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn prepare_queue_for_play(
+    mut list: Vec<Track>,
+    start_index: usize,
+    is_shuffle: bool,
+    seed: u64,
+) -> (Vec<Track>, usize) {
+    let idx = start_index.min(list.len().saturating_sub(1));
+    if is_shuffle && list.len() > 1 {
+        let chosen = list.remove(idx);
+        shuffle_slice_seeded(&mut list, seed);
+        list.insert(0, chosen);
+        (list, 0)
+    } else {
+        (list, idx)
     }
 }
 

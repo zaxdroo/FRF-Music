@@ -80,7 +80,29 @@ const BACKUP_DIR: &str = "backups";
 const DAILY_BACKUPS_KEPT: usize = 7;
 
 fn parse_library(raw: &[u8]) -> Option<PersistedData> {
-    serde_json::from_slice::<PersistedData>(raw).ok()
+    let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    serde_json::from_slice::<PersistedData>(trimmed).ok()
+}
+
+fn is_empty_library(data: &PersistedData) -> bool {
+    data.track_store.is_empty() && data.tracks.is_empty() && data.playlists.is_empty()
+}
+
+/// Atomically renames with brief retries for transient Windows AV / indexer locks.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 /// Daily copies, newest first.
@@ -120,7 +142,7 @@ fn write_flushed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Keeps today's first good library. An empty one never pushes a full one out.
 fn keep_daily_backup(data_dir: &Path, raw: &[u8], data: &PersistedData) {
-    if data.track_store.is_empty() && data.tracks.is_empty() && data.playlists.is_empty() {
+    if is_empty_library(data) {
         return;
     }
     let dir = data_dir.join(BACKUP_DIR);
@@ -176,6 +198,8 @@ pub struct Store {
     save_pending: AtomicBool,
     /// False when the file exists but could not be read: never write over it.
     writable: bool,
+    /// Set by `delete_backups()` ("Clear all data") so an intentional wipe is allowed to persist.
+    allow_empty_overwrite: AtomicBool,
 }
 
 impl Store {
@@ -210,6 +234,7 @@ impl Store {
             save_lock: Mutex::new(()),
             save_pending: AtomicBool::new(false),
             writable,
+            allow_empty_overwrite: AtomicBool::new(false),
         });
         store
     }
@@ -219,16 +244,36 @@ impl Store {
         if !self.writable {
             return;
         }
-        let snapshot = {
+        let (is_empty, snapshot) = {
             let guard = self.data.read().unwrap();
-            serde_json::to_vec_pretty(&*guard)
+            (is_empty_library(&guard), serde_json::to_vec_pretty(&*guard))
         };
         if let Ok(bytes) = snapshot {
+            // Never accidentally overwrite an existing non-empty library with an empty state
+            // (unless "Clear all data" explicitly flipped `allow_empty_overwrite`).
+            if is_empty && !self.allow_empty_overwrite.load(Ordering::Relaxed) {
+                if let Ok(existing_raw) = std::fs::read(&self.path) {
+                    if parse_library(&existing_raw).is_some_and(|d| !is_empty_library(&d)) {
+                        return;
+                    }
+                }
+            }
             let tmp = self.path.with_extension("json.tmp");
             if write_flushed(&tmp, &bytes).is_ok() {
-                // The save before this one stays beside it.
-                let _ = std::fs::rename(&self.path, self.data_dir.join(PREV_NAME));
-                let _ = std::fs::rename(&tmp, &self.path);
+                // Keep `self.path` intact while copying it to PREV_NAME so a mid-save failure
+                // or crash never leaves `library_state.json` missing.
+                if let Ok(existing_raw) = std::fs::read(&self.path) {
+                    if parse_library(&existing_raw).is_some_and(|d| !is_empty_library(&d)) {
+                        let prev_tmp = self.data_dir.join("library_state.prev.tmp");
+                        if write_flushed(&prev_tmp, &existing_raw).is_ok() {
+                            let _ = rename_with_retry(&prev_tmp, &self.data_dir.join(PREV_NAME));
+                        }
+                    }
+                }
+                let _ = rename_with_retry(&tmp, &self.path);
+                if !is_empty {
+                    self.allow_empty_overwrite.store(false, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -237,6 +282,7 @@ impl Store {
     #[allow(dead_code)]
     pub fn delete_backups(&self) {
         let _io_guard = self.save_lock.lock().unwrap();
+        self.allow_empty_overwrite.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(self.data_dir.join(PREV_NAME));
         let _ = std::fs::remove_dir_all(self.data_dir.join(BACKUP_DIR));
     }
@@ -375,6 +421,39 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         load_library(&dir, &path);
         assert!(daily_backups(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bom_parses_and_empty_save_never_clobbers_existing_library() {
+        let (dir, path) = folder("bom_guard");
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(GOOD.as_bytes());
+        std::fs::write(&path, &with_bom).unwrap();
+        let (data, writable) = load_library(&dir, &path);
+        assert_eq!(data.playlists.len(), 1);
+        assert!(writable);
+
+        // Saving an empty state without `delete_backups()` leaves the non-empty library intact.
+        let store = Store {
+            path: path.clone(),
+            downloads_dir: dir.join("downloads"),
+            data_dir: dir.clone(),
+            data: RwLock::new(PersistedData::default()),
+            save_lock: Mutex::new(()),
+            save_pending: AtomicBool::new(false),
+            writable: true,
+            allow_empty_overwrite: AtomicBool::new(false),
+        };
+        store.save_now();
+        let (after, _) = load_library(&dir, &path);
+        assert_eq!(after.playlists.len(), 1);
+
+        // Explicit clear (`delete_backups`) allows the empty write.
+        store.delete_backups();
+        store.save_now();
+        let (cleared, _) = load_library(&dir, &path);
+        assert!(cleared.playlists.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

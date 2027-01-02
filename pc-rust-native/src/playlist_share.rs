@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::io::{Read, Write};
 
 const PREFIX: &str = "FRFPL1:";
+const SONG_PREFIX: &str = "FRFSG1:";
+pub const SHARE_PAGE_URL: &str = "https://zaxdroo.github.io/FRF-Music/share/";
 const MAX_SONGS: usize = 1000;
 const SPOTIFY_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -41,57 +43,127 @@ fn is_valid_yt_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub fn encode_share_code(name: &str, tracks: &[Track]) -> String {
-    let songs: Vec<SharedSong> = tracks
-        .iter()
-        .take(MAX_SONGS)
-        .map(|t| {
-            let yt_id = t
-                .youtube_id
-                .as_deref()
-                .filter(|id| is_valid_yt_id(id))
-                .or_else(|| t.id.strip_prefix("yt-").filter(|id| is_valid_yt_id(id)))
-                .map(|s| s.to_string());
-            SharedSong {
-                id: yt_id,
-                t: t.title.clone(),
-                a: t.artist.clone(),
-                d: (t.duration > 0.0).then(|| t.duration.round() as u64),
-            }
-        })
-        .collect();
-    let payload = WirePlaylist {
-        n: name.trim().to_string(),
-        s: songs,
-    };
-    let json = serde_json::to_vec(&payload).unwrap_or_default();
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-    if enc.write_all(&json).is_ok() {
-        if let Ok(compressed) = enc.finish() {
-            return format!("{PREFIX}z{}", URL_SAFE_NO_PAD.encode(compressed));
-        }
+fn track_to_shared_song(t: &Track) -> SharedSong {
+    let yt_id = t
+        .youtube_id
+        .as_deref()
+        .filter(|id| is_valid_yt_id(id))
+        .or_else(|| t.id.strip_prefix("yt-").filter(|id| is_valid_yt_id(id)))
+        .map(|s| s.to_string());
+    SharedSong {
+        id: yt_id,
+        t: t.title.clone(),
+        a: t.artist.clone(),
+        d: (t.duration > 0.0).then(|| t.duration.round() as u64),
     }
-    format!("{PREFIX}p{}", URL_SAFE_NO_PAD.encode(json))
 }
 
-pub fn decode_share_code(text: &str) -> Option<SharedPlaylist> {
-    let idx = text.find(PREFIX)?;
-    let body = text[idx + PREFIX.len()..].trim().split_whitespace().next()?;
+fn encode_json_body(json: &[u8]) -> String {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    if enc.write_all(json).is_ok() {
+        if let Ok(compressed) = enc.finish() {
+            return format!("z{}", URL_SAFE_NO_PAD.encode(compressed));
+        }
+    }
+    format!("p{}", URL_SAFE_NO_PAD.encode(json))
+}
+
+fn decode_body_bytes(body: &str) -> Option<Vec<u8>> {
     if body.len() < 2 {
         return None;
     }
     let (mode, encoded) = body.split_at(1);
     let raw_bytes = URL_SAFE_NO_PAD.decode(encoded.trim_end_matches('=')).ok()?;
-    let json_bytes = match mode {
+    match mode {
         "z" => {
             let mut dec = DeflateDecoder::new(&raw_bytes[..]);
             let mut out = Vec::new();
             dec.read_to_end(&mut out).ok()?;
-            out
+            Some(out)
         }
-        "p" => raw_bytes,
-        _ => return None,
+        "p" => Some(raw_bytes),
+        _ => None,
+    }
+}
+
+pub fn encode_song_share_code(track: &Track) -> String {
+    let song = track_to_shared_song(track);
+    let json = serde_json::to_vec(&song).unwrap_or_default();
+    format!("{SONG_PREFIX}{}", encode_json_body(&json))
+}
+
+pub fn song_share_url(track: &Track) -> String {
+    let code = encode_song_share_code(track);
+    let body = code.strip_prefix(SONG_PREFIX).unwrap_or(&code);
+    format!("{SHARE_PAGE_URL}#s={body}")
+}
+
+pub fn playlist_share_url(name: &str, tracks: &[Track]) -> String {
+    let code = encode_share_code(name, tracks);
+    let body = code.strip_prefix(PREFIX).unwrap_or(&code);
+    format!("{SHARE_PAGE_URL}#p={body}")
+}
+
+pub fn is_frf_share_link(text: &str) -> bool {
+    let s = text.trim();
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("frfmusic://")
+        || lower.starts_with("https://zaxdroo.github.io/frf-music/share/")
+        || lower.starts_with("http://zaxdroo.github.io/frf-music/share/")
+}
+
+fn extract_hash_param<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("#{key}=");
+    let pos = text.find(&marker)?;
+    let rest = &text[pos + marker.len()..];
+    let body = rest.split(['&', ' ', '\r', '\n', '\t']).next()?.trim();
+    (!body.is_empty()).then_some(body)
+}
+
+pub fn decode_song_share_code(text: &str) -> Option<SharedSong> {
+    let body = if let Some(b) = extract_hash_param(text, "s") {
+        b.strip_prefix(SONG_PREFIX).unwrap_or(b)
+    } else if let Some(idx) = text.find(SONG_PREFIX) {
+        text[idx + SONG_PREFIX.len()..]
+            .trim()
+            .split_whitespace()
+            .next()?
+    } else {
+        return None;
     };
+    let json_bytes = decode_body_bytes(body)?;
+    let s: SharedSong = serde_json::from_slice(&json_bytes).ok()?;
+    let title = s.t.trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some(SharedSong {
+        id: s.id.filter(|id| is_valid_yt_id(id)),
+        t: title.to_string(),
+        a: s.a.trim().to_string(),
+        d: s.d,
+    })
+}
+
+pub fn encode_share_code(name: &str, tracks: &[Track]) -> String {
+    let songs: Vec<SharedSong> = tracks.iter().take(MAX_SONGS).map(track_to_shared_song).collect();
+    let payload = WirePlaylist {
+        n: name.trim().to_string(),
+        s: songs,
+    };
+    let json = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("{PREFIX}{}", encode_json_body(&json))
+}
+
+pub fn decode_share_code(text: &str) -> Option<SharedPlaylist> {
+    let body = if let Some(b) = extract_hash_param(text, "p") {
+        b.strip_prefix(PREFIX).unwrap_or(b)
+    } else if let Some(idx) = text.find(PREFIX) {
+        text[idx + PREFIX.len()..].trim().split_whitespace().next()?
+    } else {
+        return None;
+    };
+    let json_bytes = decode_body_bytes(body)?;
     let wire: WirePlaylist = serde_json::from_slice(&json_bytes).ok()?;
     let songs: Vec<SharedSong> = wire
         .s
@@ -254,6 +326,20 @@ pub fn parse_import_text(text: &str, default_name: &str) -> Option<(SharedPlayli
     }
     if let Some(pl) = decode_share_code(trimmed) {
         return Some((pl, "share"));
+    }
+    if let Some(song) = decode_song_share_code(trimmed) {
+        let name = if song.a.is_empty() {
+            song.t.clone()
+        } else {
+            format!("{} — {}", song.t, song.a)
+        };
+        return Some((
+            SharedPlaylist {
+                name,
+                songs: vec![song],
+            },
+            "song",
+        ));
     }
     let csv_songs = songs_from_csv(trimmed);
     if !csv_songs.is_empty() {
@@ -756,6 +842,25 @@ mod tests {
             parse_spotify_link("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123"),
             Some(("playlist".into(), "37i9dQZF1DXcBWIGoYBM5M".into()))
         );
+
+        let song_url = song_share_url(&tracks[0]);
+        assert!(song_url.starts_with("https://zaxdroo.github.io/FRF-Music/share/#s=z"));
+        assert!(is_frf_share_link(&song_url));
+        let ds = decode_song_share_code(&song_url).expect("song url should decode");
+        assert_eq!(ds.id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(ds.t, "Never Gonna Give You Up");
+        assert_eq!(ds.a, "Rick Astley");
+        assert_eq!(ds.d, Some(213));
+
+        let pl_url = playlist_share_url("80s Classics", &tracks);
+        assert!(pl_url.starts_with("https://zaxdroo.github.io/FRF-Music/share/#p=z"));
+        let dp = decode_share_code(&pl_url).expect("playlist url should decode");
+        assert_eq!(dp.name, "80s Classics");
+        assert_eq!(dp.songs.len(), 1);
+        assert!(decode_share_code(&pl_url.replace(SHARE_PAGE_URL, "frfmusic://share")).is_some());
+        assert!(is_frf_share_link("frfmusic://share#p=zabc"));
+        let (_, kind) = parse_import_text(&song_url, "Default").expect("import song link");
+        assert_eq!(kind, "song");
     }
 
     #[test]

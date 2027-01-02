@@ -18,6 +18,15 @@ const ARTIST_BIO_CACHE_TTL_SECS: u64 = 7 * 86_400; // 7 days
 const ARTIST_BIO_CACHE_MAX_ENTRIES: usize = 60;
 
 #[derive(Clone, Debug)]
+pub struct SearchPreviewItem {
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+    pub video_id: Option<String>,
+    pub browse_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ArtistResult {
     pub id: String,
     pub name: String,
@@ -1636,41 +1645,24 @@ impl YouTubeEngine {
     }
 
     pub async fn search_suggestions(self: &Arc<Self>, query: &str) -> Vec<String> {
+        self.search_suggestions_rich(query).await.0
+    }
+
+    pub async fn search_suggestions_rich(
+        self: &Arc<Self>,
+        query: &str,
+    ) -> (Vec<String>, Vec<SearchPreviewItem>) {
         let q = query.trim();
         if q.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Some(data) = self
             .ytm_post("music/get_search_suggestions", json!({ "input": q }), 2500)
             .await
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let mut out = Vec::new();
-        let contents = data.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        for c in contents {
-            let group = c
-                .pointer("/searchSuggestionsSectionRenderer/contents")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_else(|| vec![c]);
-            for item in group {
-                let text = item
-                    .pointer("/searchSuggestionRenderer/navigationEndpoint/searchEndpoint/query")
-                    .or_else(|| item.pointer("/searchSuggestionRenderer/suggestion/runs/0/text"))
-                    .and_then(|v| v.as_str());
-                if let Some(s) = text {
-                    let s = s.trim();
-                    if !s.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(s)) {
-                        out.push(s.to_string());
-                        if out.len() >= 8 {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-        out
+        parse_search_suggestions_rich(&data)
     }
 
     pub async fn search_all(self: &Arc<Self>, query: &str) -> FullSearchResults {
@@ -3179,6 +3171,69 @@ fn parse_shelf_items(entries: &[Value]) -> Vec<Track> {
     tracks
 }
 
+fn parse_search_suggestions_rich(data: &Value) -> (Vec<String>, Vec<SearchPreviewItem>) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut previews: Vec<SearchPreviewItem> = Vec::new();
+    let contents = data
+        .get("contents")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for c in contents {
+        let group = c
+            .pointer("/searchSuggestionsSectionRenderer/contents")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_else(|| vec![c]);
+        for item in group {
+            if texts.len() < 6 {
+                let text = item
+                    .pointer("/searchSuggestionRenderer/navigationEndpoint/searchEndpoint/query")
+                    .or_else(|| item.pointer("/searchSuggestionRenderer/suggestion/runs/0/text"))
+                    .and_then(|v| v.as_str());
+                if let Some(s) = text {
+                    let s = s.trim();
+                    if !s.is_empty() && !texts.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+                        texts.push(s.to_string());
+                    }
+                }
+            }
+            if previews.len() < 5 {
+                if let Some(r) = item.get("musicResponsiveListItemRenderer") {
+                    let title = runs_text(
+                        r.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"),
+                    );
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let subtitle = runs_text(
+                        r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"),
+                    );
+                    let thumbnail = extract_thumb(r);
+                    let video_id = r
+                        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let browse_id = r
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if video_id.is_some() || browse_id.is_some() || !thumbnail.is_empty() {
+                        previews.push(SearchPreviewItem {
+                            title,
+                            subtitle,
+                            thumbnail,
+                            video_id,
+                            browse_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (texts, previews)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3294,6 +3349,49 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "Next Page Track");
         assert_eq!(next.as_deref(), Some("tok_page_3"));
+    }
+
+    #[test]
+    fn parse_search_suggestions_rich_extracts_text_and_cover_previews() {
+        let data = json!({
+            "contents": [{
+                "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                        {
+                            "searchSuggestionRenderer": {
+                                "suggestion": { "runs": [{ "text": "blinding lights" }] },
+                                "navigationEndpoint": { "searchEndpoint": { "query": "blinding lights" } }
+                            }
+                        },
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "thumbnail": {
+                                    "musicThumbnailRenderer": {
+                                        "thumbnail": {
+                                            "thumbnails": [
+                                                { "url": "https://example.com/60.jpg", "width": 60, "height": 60 },
+                                                { "url": "https://example.com/120.jpg", "width": 120, "height": 120 }
+                                            ]
+                                        }
+                                    }
+                                },
+                                "navigationEndpoint": { "watchEndpoint": { "videoId": "J7p4bzqLvCw" } },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blinding Lights" }] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song • The Weeknd • 3.7B plays" }] } } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let (texts, previews) = parse_search_suggestions_rich(&data);
+        assert_eq!(texts, vec!["blinding lights"]);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].title, "Blinding Lights");
+        assert_eq!(previews[0].video_id.as_deref(), Some("J7p4bzqLvCw"));
+        assert!(!previews[0].thumbnail.is_empty());
     }
 
     #[test]

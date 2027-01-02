@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FRF Music — Shared</title>
+<style>
+  :root {
+    --bg: #09090d;
+    --surface: #13131b;
+    --card: #1b1b27;
+    --border: rgba(255, 255, 255, 0.10);
+    --text: #f5f6fa;
+    --muted: #a1a4b5;
+    --accent: #ffffff;
+    --accent-ink: #09090d;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: radial-gradient(circle at top center, #1b1b2a 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 36px 20px 64px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 24px;
+    color: var(--text);
+    text-decoration: none;
+    font-weight: 700;
+    font-size: 17px;
+  }
+  .brand-badge {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    display: grid;
+    place-items: center;
+  }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 24px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  }
+  .hero {
+    display: flex;
+    gap: 20px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .cover {
+    width: 132px;
+    height: 132px;
+    border-radius: 16px;
+    object-fit: cover;
+    background: var(--card);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    font-size: 40px;
+  }
+  .meta { flex: 1; min-width: 200px; }
+  .eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+  h1 {
+    margin: 0 0 6px;
+    font-size: 28px;
+    line-height: 1.15;
+    word-break: break-word;
+  }
+  .sub {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    padding: 10px 16px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+  .btn:hover { border-color: rgba(255, 255, 255, 0.35); background: #242434; }
+  .btn:active { transform: scale(0.98); }
+  .btn-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+  }
+  .btn-primary:hover { background: #e8eaf2; border-color: #e8eaf2; }
+  .tracks {
+    margin-top: 24px;
+    border-top: 1px solid var(--border);
+    padding-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    color: var(--text);
+    text-decoration: none;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .row:hover { border-color: rgba(255, 255, 255, 0.25); background: #222232; }
+  .idx {
+    width: 24px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+  .thumb {
+    width: 42px;
+    height: 42px;
+    border-radius: 8px;
+    object-fit: cover;
+    background: #101018;
+    flex-shrink: 0;
+  }
+  .row-text { flex: 1; min-width: 0; }
+  .row-title {
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row-artist {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .dur {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .hint {
+    margin-top: 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .code-input {
+    width: 100%;
+    min-height: 92px;
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    resize: vertical;
+  }
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    background: var(--accent);
+    color: var(--accent-ink);
+    padding: 9px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
+  }
+  .toast.show { opacity: 1; }
+  footer {
+    margin-top: 20px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  footer a { color: var(--text); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="brand" href="https://github.com/zaxdroo/FRF-Music/releases">
+    <span class="brand-badge" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+        <path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/>
+      </svg>
+    </span>
+    <span>FRF Music</span>
+  </a>
+
+  <div class="panel" id="app"></div>
+
+  <footer>
+    Need the app? <a href="https://github.com/zaxdroo/FRF-Music/releases">Download FRF Music on GitHub</a>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var app = document.getElementById('app');
+  var toastEl = document.getElementById('toast');
+  var toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2200);
+  }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function validYtId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
+  }
+
+  function fmtDur(sec) {
+    var s = Math.max(0, Math.round(Number(sec) || 0));
+    if (!s) return '';
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function fmtTotal(songs) {
+    var total = 0;
+    for (var i = 0; i < songs.length; i++) total += Number(songs[i].d) || 0;
+    if (total <= 0) return '';
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    if (h > 0) return h + ' hr ' + m + ' min';
+    return Math.max(1, m) + ' min';
+  }
+
+  function ytWatchUrl(song) {
+    if (validYtId(song.id)) {
+      return 'https://music.youtube.com/watch?v=' + song.id;
+    }
+    var q = ((song.t || '') + ' ' + (song.a || '')).trim();
+    return 'https://music.youtube.com/search?q=' + encodeURIComponent(q);
+  }
+
+  function b64urlToBytes(str) {
+    var clean = str.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+    while (clean.length % 4 !== 0) clean += '=';
+    var bin = atob(clean);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function decodeBody(body) {
+    if (!body || body.length < 2) throw new Error('Invalid share data');
+    var mode = body.charAt(0);
+    var bytes = b64urlToBytes(body.slice(1));
+    var text;
+    if (mode === 'p') {
+      text = new TextDecoder().decode(bytes);
+    } else if (mode === 'z') {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('Your browser does not support compressed links — copy the share code into FRF Music.');
+      }
+      var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      text = await new Response(stream).text();
+    } else {
+      throw new Error('Unsupported share format');
+    }
+    return JSON.parse(text);
+  }
+
+  function parseHash(rawHash) {
+    var h = (rawHash || '').replace(/^#/, '').trim();
+    if (!h) return null;
+    if (h.indexOf('s=') === 0) {
+      var sb = h.slice(2).replace(/^FRFSG1:/, '');
+      return { kind: 'song', body: sb, code: 'FRFSG1:' + sb, uri: 'frfmusic://share#s=' + sb };
+    }
+    if (h.indexOf('p=') === 0) {
+      var pb = h.slice(2).replace(/^FRFPL1:/, '');
+      return { kind: 'playlist', body: pb, code: 'FRFPL1:' + pb, uri: 'frfmusic://share#p=' + pb };
+    }
+    if (h.indexOf('FRFSG1:') !== -1) {
+      var sBody = h.slice(h.indexOf('FRFSG1:') + 7).split(/\s+/)[0];
+      return { kind: 'song', body: sBody, code: 'FRFSG1:' + sBody, uri: 'frfmusic://share#s=' + sBody };
+    }
+    if (h.indexOf('FRFPL1:') !== -1) {
+      var pBody = h.slice(h.indexOf('FRFPL1:') + 7).split(/\s+/)[0];
+      return { kind: 'playlist', body: pBody, code: 'FRFPL1:' + pBody, uri: 'frfmusic://share#p=' + pBody };
+    }
+    return null;
+  }
+
+  function copyText(text, label) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { showToast(label); },
+        function () { fallbackCopy(text, label); }
+      );
+    } else {
+      fallbackCopy(text, label);
+    }
+  }
+
+  function fallbackCopy(text, label) {
+    var ta = el('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); showToast(label); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function makeCover(vid) {
+    if (validYtId(vid)) {
+      var img = el('img', 'cover');
+      img.src = 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg';
+      img.alt = '';
+      return img;
+    }
+    return el('div', 'cover', '♪');
+  }
+
+  function renderEmpty(errorMsg) {
+    app.innerHTML = '';
+    app.appendChild(el('div', 'eyebrow', errorMsg ? 'Share Link Error' : 'FRF Music Share'));
+    app.appendChild(el('h1', '', errorMsg ? 'Could not open this link' : 'Share songs & playlists'));
+    app.appendChild(el('p', 'sub', errorMsg || 'Right-click any song or playlist in FRF Music and choose "Copy share link" to create a link like this.'));
+
+    var input = el('textarea', 'code-input');
+    input.placeholder = 'Paste an FRFPL1: or FRFSG1: share code here to generate a shareable link...';
+    app.appendChild(input);
+
+    var actions = el('div', 'actions');
+    var openBtn = el('button', 'btn btn-primary', 'Open share code');
+    openBtn.type = 'button';
+    openBtn.addEventListener('click', function () {
+      var raw = input.value.trim();
+      var parsed = parseHash('#' + raw);
+      if (!parsed) {
+        showToast('Paste a valid FRFPL1: or FRFSG1: code');
+        return;
+      }
+      location.hash = (parsed.kind === 'song' ? 's=' : 'p=') + parsed.body;
+    });
+    actions.appendChild(openBtn);
+    app.appendChild(actions);
+  }
+
+  function renderSong(song, info) {
+    app.innerHTML = '';
+    var title = (song && song.t ? String(song.t).trim() : '') || 'Shared Song';
+    var artist = (song && song.a ? String(song.a).trim() : '') || 'Unknown Artist';
+    var dur = fmtDur(song && song.d);
+    document.title = title + ' — ' + artist + ' · FRF Music';
+
+    var hero = el('div', 'hero');
+    hero.appendChild(makeCover(song.id));
+    var meta = el('div', 'meta');
+    meta.appendChild(el('div', 'eyebrow', 'Shared Song'));
+    meta.appendChild(el('h1', '', title));
+    meta.appendChild(el('p', 'sub', dur ? (artist + ' · ' + dur) : artist));
+    hero.appendChild(meta);
+    app.appendChild(hero);
+
+    var actions = el('div', 'actions');
+    var openApp = el('a', 'btn btn-primary', 'Open in FRF Music');
+    openApp.href = info.uri;
+    actions.appendChild(openApp);
+
+    var yt = el('a', 'btn', 'Listen on YouTube Music');
+    yt.href = ytWatchUrl(song);
+    yt.target = '_blank';
+    yt.rel = 'noopener noreferrer';
+    actions.appendChild(yt);
+
+    var cpLink = el('button', 'btn', 'Copy link');
+    cpLink.type = 'button';
+    cpLink.addEventListener('click', function () { copyText(location.href, 'Copied share link!'); });
+    actions.appendChild(cpLink);
+
+    var cpCode = el('button', 'btn', 'Copy share code');
+    cpCode.type = 'button';
+    cpCode.addEventListener('click', function () { copyText(info.code, 'Copied FRFSG1 share code!'); });
+    actions.appendChild(cpCode);
+
+    app.appendChild(actions);
+    app.appendChild(el('p', 'hint', 'If "Open in FRF Music" does not launch the app yet, copy the link or share code and paste it in FRF Music → Library → Import Playlist.'));
+  }
+
+  function renderPlaylist(pl, info) {
+    app.innerHTML = '';
+    var songs = Array.isArray(pl && pl.s) ? pl.s.filter(function (s) { return s && String(s.t || '').trim(); }) : [];
+    var name = (pl && pl.n ? String(pl.n).trim() : '') || 'Shared Playlist';
+    document.title = name + ' · FRF Music Playlist';
+
+    var firstVid = null;
+    for (var i = 0; i < songs.length; i++) {
+      if (validYtId(songs[i].id)) { firstVid = songs[i].id; break; }
+    }
+    var durWord = fmtTotal(songs);
+    var subText = songs.length + (songs.length === 1 ? ' song' : ' songs') + (durWord ? (' · ' + durWord) : '');
+
+    var hero = el('div', 'hero');
+    hero.appendChild(makeCover(firstVid));
+    var meta = el('div', 'meta');
+    meta.appendChild(el('div', 'eyebrow', 'Shared Playlist'));
+    meta.appendChild(el('h1', '', name));
+    meta.appendChild(el('p', 'sub', subText));
+    hero.appendChild(meta);
+    app.appendChild(hero);
+
+    var actions = el('div', 'actions');
+    var openApp = el('a', 'btn btn-primary', 'Open in FRF Music');
+    openApp.href = info.uri;
+    actions.appendChild(openApp);
+
+    var cpLink = el('button', 'btn', 'Copy link');
+    cpLink.type = 'button';
+    cpLink.addEventListener('click', function () { copyText(location.href, 'Copied playlist link!'); });
+    actions.appendChild(cpLink);
+
+    var cpCode = el('button', 'btn', 'Copy share code');
+    cpCode.type = 'button';
+    cpCode.addEventListener('click', function () { copyText(info.code, 'Copied FRFPL1 share code!'); });
+    actions.appendChild(cpCode);
+
+    app.appendChild(actions);
+    app.appendChild(el('p', 'hint', 'Click "Open in FRF Music" to import this playlist directly, or paste the link/code into Library → Import Playlist. Click any song below to play it on YouTube Music.'));
+
+    var list = el('div', 'tracks');
+    songs.forEach(function (song, idx) {
+      var row = el('a', 'row');
+      row.href = ytWatchUrl(song);
+      row.target = '_blank';
+      row.rel = 'noopener noreferrer';
+      row.appendChild(el('div', 'idx', String(idx + 1)));
+      if (validYtId(song.id)) {
+        var img = el('img', 'thumb');
+        img.src = 'https://i.ytimg.com/vi/' + song.id + '/default.jpg';
+        img.alt = '';
+        img.loading = 'lazy';
+        row.appendChild(img);
+      }
+      var rt = el('div', 'row-text');
+      rt.appendChild(el('div', 'row-title', String(song.t || '')));
+      rt.appendChild(el('div', 'row-artist', String(song.a || 'Unknown Artist')));
+      row.appendChild(rt);
+      var d = fmtDur(song.d);
+      if (d) row.appendChild(el('div', 'dur', d));
+      list.appendChild(row);
+    });
+    app.appendChild(list);
+  }
+
+  async function boot() {
+    var info = parseHash(location.hash);
+    if (!info) {
+      renderEmpty('');
+      return;
+    }
+    try {
+      var data = await decodeBody(info.body);
+      if (info.kind === 'song') {
+        renderSong(data, info);
+      } else {
+        renderPlaylist(data, info);
+      }
+    } catch (e) {
+      renderEmpty(e && e.message ? e.message : 'This share link appears incomplete or damaged.');
+    }
+  }
+
+  window.addEventListener('hashchange', boot);
+  boot();
+})();
+</script>
+</body>
+</html>

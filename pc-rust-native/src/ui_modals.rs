@@ -17,8 +17,8 @@ use crate::models::Track;
 use crate::native_player::{AlarmConfig, ImportSongDraft, LyricsFsLayout, DAY_NAMES};
 use crate::playlist_share::{
     encode_share_code, fetch_spotify_import_with_meta, looks_like_spotify, parse_import_text,
-    pick_best_track_match, share_message, shared_song_to_direct_track, spotify_fallback_query,
-    spotify_search_query, SharedPlaylist, SharedSong,
+    pick_best_track_match, playlist_share_url, share_message, shared_song_to_direct_track,
+    spotify_fallback_query, spotify_search_query, SharedPlaylist, SharedSong,
 };
 use crate::theme::{install_system_fonts_for_lang, with_alpha, ThemePalette, THEMES};
 use crate::ui::FrfNativeApp;
@@ -1213,11 +1213,8 @@ impl FrfNativeApp {
                     self.player.play_queue(songs.clone(), 0);
                     *close = true;
                 }
-                if !songs.is_empty() && modal_menu_row(ui, "plm_shuf", Icon::Shuffle, "Shuffle", false, pal).clicked() {
-                    if !snap.is_shuffle {
-                        self.player.toggle_shuffle();
-                    }
-                    self.player.play_queue(songs.clone(), 0);
+                if !songs.is_empty() && modal_menu_row(ui, "plm_shuf", Icon::Shuffle, "Shuffle", snap.is_shuffle && !snap.is_smart_shuffle, pal).clicked() {
+                    self.player.play_shuffled(songs.clone());
                     *close = true;
                 }
                 if modal_menu_row(ui, "plm_ren", Icon::Edit, "Rename playlist", false, pal).clicked() {
@@ -1258,6 +1255,11 @@ impl FrfNativeApp {
                         self.covers.evict(old);
                     }
                     self.player.set_playlist_cover(&pl.id, None);
+                    *close = true;
+                }
+                if !songs.is_empty() && modal_menu_row(ui, "plm_share_url", Icon::Share, "Copy share link", false, pal).clicked() {
+                    ctx.copy_text(playlist_share_url(&pl.name, &songs));
+                    self.show_toast("Copied playlist share link!", now_s);
                     *close = true;
                 }
                 if !songs.is_empty() && modal_menu_row(ui, "plm_share", Icon::Share, "Copy FRFPL1 share code", false, pal).clicked() {
@@ -1715,20 +1717,20 @@ impl FrfNativeApp {
             "multi_import_modal",
             Some(Icon::FolderPlus),
             "Import Playlist",
-            Some("YouTube Music, Spotify, FRFPL1 share code, CSV or song list"),
+            Some("FRF share link, YouTube Music, Spotify, FRFPL1/FRFSG1 code, CSV or song list"),
             490.0,
             560.0,
             pal,
             |ui, _close| {
                 ui.label(
-                    RichText::new("Paste a YouTube Music URL, Spotify link, FRFPL1 share code, CSV, or plain song list:")
+                    RichText::new("Paste an FRF share link, YouTube Music URL, Spotify link, FRFPL1/FRFSG1 code, CSV, or plain song list:")
                         .size(12.5)
                         .color(pal.text_secondary),
                 );
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.import_url_input)
-                        .hint_text("https://open.spotify.com/playlist/... | https://music.youtube.com/playlist?list=... | FRFPL1:...")
+                        .hint_text("https://zaxdroo.github.io/FRF-Music/share/#... | https://open.spotify.com/... | FRFPL1:...")
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
@@ -1998,7 +2000,7 @@ impl FrfNativeApp {
         }
     }
 
-    /// "Update available": GitHub is asked once per start.
+    /// "Update available": GitHub is checked on start and every 30 minutes.
     fn draw_update_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         use crate::update::{UpdateState, Updater};
         let player = self.player.clone();
@@ -2046,7 +2048,7 @@ impl FrfNativeApp {
                     (Some(message), _) => message.clone(),
                     (None, Some(p)) => format!("Downloading... {p}%. The app restarts when it is done."),
                     (None, None) => format!(
-                        "You have {}. Your library and settings are kept.",
+                        "You have {}. Your library and settings are kept. Updates are checked every 30 minutes.",
                         env!("CARGO_PKG_VERSION")
                     ),
                 };
@@ -2094,8 +2096,8 @@ impl FrfNativeApp {
         file: &std::path::Path,
     ) {
         let result = std::env::current_exe().and_then(|exe| {
+            self.player.persist_session();
             crate::update::replace_exe(file, &exe)?;
-            self.player.store.save_now();
             std::process::Command::new(&exe).arg("--after-update").spawn()?;
             Ok(())
         });

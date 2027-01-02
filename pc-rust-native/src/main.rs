@@ -76,21 +76,34 @@ fn main() {
         .collect();
 
     // After an update: wait for the old app to close and remove its exe.
+    let just_updated = args.iter().any(|a| a == "--after-update");
     if !is_snapshot {
         if let Ok(exe) = std::env::current_exe() {
-            update::finish_update(&exe, args.iter().any(|a| a == "--after-update"));
+            update::finish_update(&exe, just_updated);
         }
     }
 
     // Enforce single-instance guard & forward CLI paths to an already-running primary instance.
-    // Skipped for headless --snapshot invocations.
+    // Skipped for headless --snapshot invocations. Right after an update, retry briefly in case
+    // the previous process is still releasing its mutex.
     let _single_instance_guard = if is_snapshot {
         None
     } else {
-        match win_integration::try_acquire_single_instance(&startup_paths) {
-            win_integration::SingleInstanceResult::Primary(guard) => Some(guard),
-            win_integration::SingleInstanceResult::AlreadyRunning => return,
+        let mut acquired = None;
+        let max_tries = if just_updated { 20 } else { 1 };
+        for attempt in 0..max_tries {
+            match win_integration::try_acquire_single_instance(&startup_paths) {
+                win_integration::SingleInstanceResult::Primary(guard) => {
+                    acquired = Some(guard);
+                    break;
+                }
+                win_integration::SingleInstanceResult::AlreadyRunning if attempt + 1 < max_tries => {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                win_integration::SingleInstanceResult::AlreadyRunning => return,
+            }
         }
+        acquired
     };
 
     // Cap worker & blocking thread pools: a desktop audio player is I/O-bound and does not
@@ -301,11 +314,25 @@ fn main() {
         viewport = viewport.with_icon(Arc::new(ico));
     }
 
-    let startup_audio = effects::collect_audio_files_recursive(&startup_paths);
+    let mut startup_links = Vec::new();
+    let mut startup_file_args = Vec::new();
+    for p in startup_paths {
+        let s = p.to_string_lossy();
+        if playlist_share::is_frf_share_link(&s) {
+            startup_links.push(s.into_owned());
+        } else {
+            startup_file_args.push(p);
+        }
+    }
+    if !is_snapshot {
+        std::thread::spawn(win_integration::register_url_protocol);
+    }
+    let startup_audio = effects::collect_audio_files_recursive(&startup_file_args);
 
     if let Err(err) = sw_host::run_native_software(viewport, move |egui_ctx| {
         let mut app = FrfNativeApp::new(egui_ctx, player, covers, shell_queue, home_picks);
         app.queue_startup_paths(startup_audio);
+        app.queue_startup_links(startup_links);
         app
     }) {
         eprintln!("FRF Music exited with error: {err}");

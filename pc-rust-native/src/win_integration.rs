@@ -347,12 +347,57 @@ pub enum SingleInstanceResult {
 }
 
 fn resolve_startup_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("frfmusic://")
+        || lower.starts_with("https://")
+        || lower.starts_with("http://")
+    {
+        return path.to_path_buf();
+    }
     if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    }
+}
+
+/// Registers the per-user `frfmusic://` URI scheme under HKCU so share links on
+/// GitHub Pages can launch FRF Music directly without admin privileges.
+pub fn register_url_protocol() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe_s = exe.to_string_lossy();
+        let cmd = format!("\"{exe_s}\" \"%1\"");
+        let icon = format!("\"{exe_s}\",0");
+        let entries: [(&str, &str, &str); 4] = [
+            (r"HKCU\Software\Classes\frfmusic", "", "URL:FRF Music"),
+            (r"HKCU\Software\Classes\frfmusic", "URL Protocol", ""),
+            (r"HKCU\Software\Classes\frfmusic\DefaultIcon", "", &icon),
+            (r"HKCU\Software\Classes\frfmusic\shell\open\command", "", &cmd),
+        ];
+        for (key, name, val) in entries {
+            let mut c = std::process::Command::new("reg");
+            c.args(["add", key]);
+            if name.is_empty() {
+                c.args(["/ve"]);
+            } else {
+                c.args(["/v", name]);
+            }
+            c.args(["/t", "REG_SZ", "/d", val, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let _ = c.status();
+        }
     }
 }
 
