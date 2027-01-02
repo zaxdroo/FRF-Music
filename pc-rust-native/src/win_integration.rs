@@ -32,6 +32,7 @@ pub enum HostWakeEvent {
     ForceQuit,
     WakeShell,
     TrayTooltipUpdated,
+    ThemeIconUpdated,
 }
 
 static HOST_WAKE: OnceLock<Box<dyn Fn(HostWakeEvent) + Send + Sync>> = OnceLock::new();
@@ -163,6 +164,100 @@ thread_local! {
 
 static LAST_TRAY_TOOLTIP: Mutex<String> = Mutex::new(String::new());
 static PENDING_TRAY_TOOLTIP: Mutex<Option<String>> = Mutex::new(None);
+static LAST_THEME_ICON: Mutex<Option<([u8; 3], [u8; 3])>> = Mutex::new(None);
+static PENDING_THEME_ICON: Mutex<Option<([u8; 3], [u8; 3])>> = Mutex::new(None);
+
+pub fn seed_theme_icon_colors(bg: [u8; 3], fg: [u8; 3]) {
+    *LAST_THEME_ICON.lock().unwrap_or_else(|e| e.into_inner()) = Some((bg, fg));
+}
+
+pub fn update_app_icon_colors(bg: [u8; 3], fg: [u8; 3]) {
+    {
+        let mut last = LAST_THEME_ICON.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some((bg, fg)) {
+            return;
+        }
+        *last = Some((bg, fg));
+    }
+    {
+        let mut pending = PENDING_THEME_ICON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pending = Some((bg, fg));
+    }
+    emit_host_event(HostWakeEvent::ThemeIconUpdated);
+}
+
+pub fn take_pending_theme_icon() -> Option<([u8; 3], [u8; 3])> {
+    PENDING_THEME_ICON
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub fn set_tray_icon_rgba(rgba: Vec<u8>, width: u32, height: u32) {
+    if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, width, height) {
+        MAIN_TRAY_ICON.with(|slot| {
+            if let Some(tray) = slot.borrow().as_ref() {
+                let _ = tray.set_icon(Some(icon));
+            }
+        });
+    }
+}
+
+/// Renders a crisp rounded-square RGBA app icon using `bg` for the badge and
+/// `fg` for the musical-note glyph extracted from `png_bytes`.
+pub fn render_themed_icon_rgba(
+    png_bytes: &[u8],
+    bg: [u8; 3],
+    fg: [u8; 3],
+) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(png_bytes).ok()?;
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let side = w.min(h) as f32;
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let half = side * 0.5 - 1.0;
+    let rad = side * 0.24;
+    let bg_luma = (0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32) / 255.0;
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+
+    for y in 0..h {
+        for x in 0..w {
+            let px = (x as f32 + 0.5 - cx).abs();
+            let py = (y as f32 + 0.5 - cy).abs();
+            let qx = px - (half - rad);
+            let qy = py - (half - rad);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+            let bg_a = (0.5 - d).clamp(0.0, 1.0);
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            if bg_a <= 0.001 {
+                continue;
+            }
+            let src = rgba.get_pixel(x, y);
+            let orig_a = src[3] as f32 / 255.0;
+            let lum =
+                (0.299 * src[0] as f32 + 0.587 * src[1] as f32 + 0.114 * src[2] as f32) / 255.0;
+            let note_a = ((lum - 0.35) / 0.55).clamp(0.0, 1.0) * orig_a;
+
+            let (mut br, mut bg_c, mut bb) = (bg[0] as f32, bg[1] as f32, bg[2] as f32);
+            // Subtle outer border for very bright badges (e.g., Classic Black) on light taskbars.
+            if bg_luma > 0.80 && d > -1.8 {
+                let rim = ((d + 1.8) / 1.8).clamp(0.0, 1.0) * 0.32;
+                br = br * (1.0 - rim) + 95.0 * rim;
+                bg_c = bg_c * (1.0 - rim) + 95.0 * rim;
+                bb = bb * (1.0 - rim) + 108.0 * rim;
+            }
+
+            out[idx] = (fg[0] as f32 * note_a + br * (1.0 - note_a)).round() as u8;
+            out[idx + 1] = (fg[1] as f32 * note_a + bg_c * (1.0 - note_a)).round() as u8;
+            out[idx + 2] = (fg[2] as f32 * note_a + bb * (1.0 - note_a)).round() as u8;
+            out[idx + 3] = (bg_a * 255.0).round() as u8;
+        }
+    }
+    Some((out, w, h))
+}
 
 pub fn register_tray_icon(icon: tray_icon::TrayIcon) {
     MAIN_TRAY_ICON.with(|slot| {
@@ -1653,5 +1748,29 @@ mod tests {
         let (ws_mb, priv_mb) = process_memory_usage_mb().expect("memory info available on Windows");
         assert!(ws_mb > 0.5 && ws_mb < 4096.0, "ws_mb={ws_mb}");
         assert!(priv_mb > 0.1 && priv_mb < 4096.0, "priv_mb={priv_mb}");
+    }
+
+    #[test]
+    fn render_themed_icon_recolors_badge_and_note_with_transparent_corners() {
+        let (rgba, w, h) =
+            render_themed_icon_rgba(crate::APP_ICON_PNG, [0, 240, 255], [9, 4, 20])
+                .expect("themed icon renders");
+        assert_eq!((w, h), (128, 128));
+        assert_eq!(rgba.len(), 128 * 128 * 4);
+        assert_eq!(rgba[3], 0, "outer corner should stay transparent");
+
+        let mut badge_px = 0usize;
+        let mut note_px = 0usize;
+        for chunk in rgba.chunks_exact(4) {
+            if chunk[3] == 255 {
+                if chunk[0] == 0 && chunk[1] == 240 && chunk[2] == 255 {
+                    badge_px += 1;
+                } else if chunk[0] == 9 && chunk[1] == 4 && chunk[2] == 20 {
+                    note_px += 1;
+                }
+            }
+        }
+        assert!(badge_px > 10_000, "expected theme badge pixels, got {badge_px}");
+        assert!(note_px > 800, "expected theme note pixels, got {note_px}");
     }
 }

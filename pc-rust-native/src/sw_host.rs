@@ -440,6 +440,32 @@ where
                 crate::win_integration::HostWakeEvent::TrayTooltipUpdated => {
                     crate::win_integration::flush_pending_tray_tooltip();
                 }
+                crate::win_integration::HostWakeEvent::ThemeIconUpdated => {
+                    if let Some((bg, fg)) = crate::win_integration::take_pending_theme_icon() {
+                        if let Some((rgba, w, h)) =
+                            crate::win_integration::render_themed_icon_rgba(
+                                crate::APP_ICON_PNG,
+                                bg,
+                                fg,
+                            )
+                        {
+                            crate::win_integration::set_tray_icon_rgba(rgba.clone(), w, h);
+                            if let Ok(winit_ico) =
+                                winit::window::Icon::from_rgba(rgba.clone(), w, h)
+                            {
+                                let egui_ico = Arc::new(egui::IconData {
+                                    rgba,
+                                    width: w,
+                                    height: h,
+                                });
+                                for vp in self.viewports.values_mut() {
+                                    vp.window.set_window_icon(Some(winit_ico.clone()));
+                                    vp.builder.icon = Some(egui_ico.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             },
         }
     }

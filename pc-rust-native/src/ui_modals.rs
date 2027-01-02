@@ -463,6 +463,13 @@ impl FrfNativeApp {
                                     .color(with_alpha(pal.text_primary, a)),
                             );
                         });
+                    let dismiss = ui
+                        .interact(resp.response.rect, egui::Id::new("frf_toast_dismiss"), Sense::click())
+                        .on_hover_text("Click to dismiss");
+                    if dismiss.clicked() {
+                        self.extra.toast = None;
+                        self.player.clear_download_status();
+                    }
                     if let Some(frac) = progress_opt {
                         let r = resp.response.rect;
                         let pad = 14.0_f32;
@@ -3429,7 +3436,7 @@ impl FrfNativeApp {
                             self.show_toast(format!("Visualizer: {next_v}"), now_s);
                         }
                         "offline_mode" => {
-                            let next = !self.player.offline_only();
+                            let next = !self.player.manual_offline_only();
                             self.player.set_offline_only(next);
                             self.show_toast(
                                 if next {

@@ -41,6 +41,7 @@ use crate::ui_widgets::{
 };
 use crate::yt_native::{
     ArtistDetailData, CommunityPlaylist, FullSearchResults, HomeShelfRow, SearchPreviewItem,
+    TopResultCard,
 };
 use egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
@@ -266,6 +267,9 @@ pub struct FrfNativeApp {
     quick_picks_page: usize,
     saved_mix_names: HashSet<String>,
     home_strip_scroll: HashMap<String, f32>,
+    home_artist_photos: Arc<Mutex<HashMap<String, (Option<String>, Option<String>)>>>,
+    home_artist_photos_requested: HashSet<String>,
+    pending_speed_slider: Option<f32>,
 
     // Search
     search_input: String,
@@ -276,9 +280,13 @@ pub struct FrfNativeApp {
     searching: Arc<Mutex<bool>>,
     search_gen: Arc<AtomicU64>,
     search_loading_more: Arc<Mutex<bool>>,
+    search_artists_loading_more: Arc<Mutex<bool>>,
+    search_albums_loading_more: Arc<Mutex<bool>>,
     search_playlists_loading_more: Arc<Mutex<bool>>,
     suggestions: Arc<Mutex<(String, Vec<String>)>>,
     suggestion_previews: Arc<Mutex<(String, Vec<SearchPreviewItem>)>>,
+    suggest_gen: Arc<AtomicU64>,
+    suggest_selected_idx: Option<usize>,
     suggestions_open: bool,
     last_suggest_at: Option<f64>,
     suggest_query_sent: String,
@@ -391,6 +399,25 @@ pub struct FrfNativeApp {
     last_hover_prefetch_at: f64,
     last_window_title: String,
     logo_tex: Option<egui::TextureHandle>,
+}
+
+fn extract_history_youtube_id(song_id: &str) -> Option<String> {
+    if song_id.starts_with("local-") || song_id.starts_with("local_") {
+        return None;
+    }
+    let stripped = song_id
+        .strip_prefix("yt-")
+        .or_else(|| song_id.strip_prefix("yt_"))
+        .unwrap_or(song_id);
+    if stripped.len() == 11
+        && stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
 }
 
 fn build_logo_mask_image(png_bytes: &[u8]) -> Option<egui::ColorImage> {
@@ -588,6 +615,9 @@ impl FrfNativeApp {
             quick_picks_page: 0,
             saved_mix_names: HashSet::new(),
             home_strip_scroll: HashMap::new(),
+            home_artist_photos: Arc::new(Mutex::new(HashMap::new())),
+            home_artist_photos_requested: HashSet::new(),
+            pending_speed_slider: None,
             search_input: String::new(),
             submitted_query: String::new(),
             focus_search_next: false,
@@ -596,9 +626,13 @@ impl FrfNativeApp {
             searching: Arc::new(Mutex::new(false)),
             search_gen: Arc::new(AtomicU64::new(0)),
             search_loading_more: Arc::new(Mutex::new(false)),
+            search_artists_loading_more: Arc::new(Mutex::new(false)),
+            search_albums_loading_more: Arc::new(Mutex::new(false)),
             search_playlists_loading_more: Arc::new(Mutex::new(false)),
             suggestions: Arc::new(Mutex::new((String::new(), Vec::new()))),
             suggestion_previews: Arc::new(Mutex::new((String::new(), Vec::new()))),
+            suggest_gen: Arc::new(AtomicU64::new(0)),
+            suggest_selected_idx: None,
             suggestions_open: false,
             last_suggest_at: None,
             suggest_query_sent: String::new(),
@@ -1002,11 +1036,142 @@ impl FrfNativeApp {
         if clean.is_empty() {
             return;
         }
+        // Handle pasted share links, Spotify URLs, and YouTube video/playlist URLs immediately.
+        if let Some(action) = detect_search_url(&clean) {
+            self.suggestions_open = false;
+            self.suggest_selected_idx = None;
+            let now_s = ctx.input(|i| i.time);
+            match action {
+                SearchUrlAction::ShareLink(raw) => {
+                    self.handle_incoming_share_link(&raw, ctx);
+                    return;
+                }
+                SearchUrlAction::SpotifyPlaylist(url) => {
+                    self.import_playlist_open = true;
+                    self.import_url_input = url;
+                    self.extra.import_kind = "spotify".into();
+                    self.extra.import_notice.clear();
+                    *self.import_status.lock().unwrap() = None;
+                    self.show_toast("Spotify playlist detected — click Import to load!", now_s);
+                    return;
+                }
+                SearchUrlAction::SpotifyTrack(url) => {
+                    let p = self.player.clone();
+                    let egui_ctx = ctx.clone();
+                    let out = self.search_results.clone();
+                    let flag = self.searching.clone();
+                    let gen_ref = self.search_gen.clone();
+                    let my_gen = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.nav = NavSection::Search;
+                    self.search_input = clean.clone();
+                    self.submitted_query = "Spotify link".to_string();
+                    *flag.lock().unwrap() = true;
+                    self.show_toast("Looking up Spotify track...", now_s);
+                    self.player.runtime.spawn(async move {
+                        let oembed_url = format!(
+                            "https://open.spotify.com/oembed?url={}",
+                            url.replace('&', "%26")
+                        );
+                        let title = if let Ok(Ok(resp)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            p.http.get(&oembed_url).send(),
+                        )
+                        .await
+                        {
+                            resp.json::<serde_json::Value>()
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                        } else {
+                            None
+                        };
+                        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                            let res = p.youtube.search_all(&t).await;
+                            if gen_ref.load(Ordering::Relaxed) == my_gen {
+                                *out.lock().unwrap() = res;
+                                *flag.lock().unwrap() = false;
+                            }
+                        } else if gen_ref.load(Ordering::Relaxed) == my_gen {
+                            *flag.lock().unwrap() = false;
+                        }
+                        egui_ctx.request_repaint();
+                    });
+                    return;
+                }
+                SearchUrlAction::YouTubePlaylist(pl_id) => {
+                    let browse_id = if pl_id.starts_with("VL") || pl_id.starts_with("MP") {
+                        pl_id
+                    } else {
+                        format!("VL{pl_id}")
+                    };
+                    self.open_remote_collection_with_thumb(
+                        "YouTube Playlist".to_string(),
+                        "Pasted link".to_string(),
+                        browse_id,
+                        None,
+                        ctx,
+                    );
+                    self.show_toast("Opening YouTube playlist...", now_s);
+                    return;
+                }
+                SearchUrlAction::YouTubeVideo(vid) => {
+                    let p = self.player.clone();
+                    let egui_ctx = ctx.clone();
+                    self.show_toast("Loading YouTube link...", now_s);
+                    self.player.runtime.spawn(async move {
+                        let oembed_url = format!(
+                            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"
+                        );
+                        let (mut title, mut artist, mut thumb) = (
+                            "YouTube Track".to_string(),
+                            "YouTube".to_string(),
+                            Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+                        );
+                        if let Ok(Ok(resp)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            p.http.get(&oembed_url).send(),
+                        )
+                        .await
+                        {
+                            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                if let Some(t) = v.get("title").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                    title = t.to_string();
+                                }
+                                if let Some(a) = v.get("author_name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                    artist = a.to_string();
+                                }
+                                if let Some(u) = v.get("thumbnail_url").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                    thumb = Some(u.to_string());
+                                }
+                            }
+                        }
+                        let track = Track {
+                            id: format!("yt-{vid}"),
+                            title,
+                            artist,
+                            album: "Unknown Album".to_string(),
+                            duration: 0.0,
+                            url: String::new(),
+                            cover_url: thumb,
+                            is_local: Some(false),
+                            is_you_tube: Some(true),
+                            youtube_id: Some(vid),
+                            genre: None,
+                            added_at: 0,
+                        };
+                        p.play_with_radio(track.clone(), vec![track]);
+                        egui_ctx.request_repaint();
+                    });
+                    return;
+                }
+            }
+        }
         self.nav = NavSection::Search;
         self.expanded_player = false;
         self.collection = None;
         self.active_artist = None;
         self.suggestions_open = false;
+        self.suggest_selected_idx = None;
         self.search_input = clean.clone();
         self.submitted_query = clean.clone();
         self.search_history.retain(|q| !q.eq_ignore_ascii_case(&clean));
@@ -1017,6 +1182,8 @@ impl FrfNativeApp {
         self.player.push_search_history(&clean);
 
         *self.search_loading_more.lock().unwrap() = false;
+        *self.search_artists_loading_more.lock().unwrap() = false;
+        *self.search_albums_loading_more.lock().unwrap() = false;
         *self.search_playlists_loading_more.lock().unwrap() = false;
         let my_gen = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
         if self.player.offline_only() {
@@ -1680,14 +1847,19 @@ impl FrfNativeApp {
                 let q = self.search_input.trim().to_string();
                 if !q.is_empty() && self.suggest_query_sent != q {
                     self.suggest_query_sent = q.clone();
+                    let my_sug_gen = self.suggest_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let sug_gen_ref = self.suggest_gen.clone();
                     let p = self.player.clone();
                     let sug = self.suggestions.clone();
                     let prev_arc = self.suggestion_previews.clone();
                     let egui_ctx = ctx.clone();
                     self.player.runtime.spawn(async move {
                         let (list, previews) = p.youtube.search_suggestions_rich(&q).await;
-                        *sug.lock().unwrap() = (q.clone(), list);
-                        *prev_arc.lock().unwrap() = (q, previews);
+                        // Race-guard: ignore stale responses if user kept typing.
+                        if sug_gen_ref.load(Ordering::Relaxed) == my_sug_gen {
+                            *sug.lock().unwrap() = (q.clone(), list);
+                            *prev_arc.lock().unwrap() = (q, previews);
+                        }
                         egui_ctx.request_repaint();
                     });
                 }
@@ -1704,6 +1876,10 @@ impl FrfNativeApp {
             .and_then(|u| self.covers.get_large(ctx, u));
         let art_palette = cur_cover.as_ref().map(|(_, p)| *p);
         let mut palette = resolve_palette(&snap.settings, art_palette.map(|a| a.accent));
+        crate::win_integration::update_app_icon_colors(
+            [palette.highlight.r(), palette.highlight.g(), palette.highlight.b()],
+            [palette.text_inverse.r(), palette.text_inverse.g(), palette.text_inverse.b()],
+        );
         let liquid_glass = snap.settings.liquid_glass.unwrap_or(false);
         if liquid_glass && palette.is_light() {
             palette.surface = Color32::from_rgba_unmultiplied(255, 255, 255, 190);
@@ -2478,7 +2654,8 @@ impl FrfNativeApp {
                                     for (mins, lbl) in [(0, "Off"), (15, "15m"), (30, "30m"), (60, "60m"), (-1, "End of song")] {
                                         let act = snap.settings.sleep_timer_minutes == mins;
                                         if pill_btn(ui, lbl, act, pal).clicked() {
-                                            self.player.set_sleep_timer(mins);
+                                            let next = if act && mins != 0 { 0 } else { mins };
+                                            self.player.set_sleep_timer(next);
                                         }
                                     }
                                 });
@@ -3030,13 +3207,18 @@ impl FrfNativeApp {
 
         let lang_sb = snap.settings.language.as_str();
         if self.player.offline_only() {
+            let is_auto = self.player.is_auto_offline() && !self.player.manual_offline_only();
             ui.add_space(6.0);
             let (off_r, off_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-            let off_col = Color32::from_rgb(251, 191, 36);
+            let off_col = if is_auto {
+                Color32::from_rgb(249, 115, 22)
+            } else {
+                Color32::from_rgb(251, 191, 36)
+            };
             ui.painter().rect_filled(
                 off_r,
                 CornerRadius::same(99),
-                Color32::from_rgba_unmultiplied(251, 191, 36, if off_resp.hovered() { 48 } else { 28 }),
+                with_alpha(off_col, if off_resp.hovered() { 48 } else { 28 }),
             );
             ui.painter().rect_stroke(
                 off_r,
@@ -3048,23 +3230,36 @@ impl FrfNativeApp {
             ui.painter().text(
                 Pos2::new(off_r.left() + 30.0, off_r.center().y),
                 egui::Align2::LEFT_CENTER,
-                i18n::tr(lang_sb, "OFFLINE"),
+                if is_auto {
+                    "NO INTERNET"
+                } else {
+                    i18n::tr(lang_sb, "OFFLINE")
+                },
                 egui::FontId::proportional(11.5),
                 off_col,
             );
             ui.painter().text(
                 Pos2::new(off_r.right() - 10.0, off_r.center().y),
                 egui::Align2::RIGHT_CENTER,
-                "×",
+                if is_auto { "↻" } else { "×" },
                 egui::FontId::proportional(12.5),
                 with_alpha(off_col, 200),
             );
             if off_resp
-                .on_hover_text("Offline Mode active — click to go back online")
+                .on_hover_text(if is_auto {
+                    "No internet detected — click to retry connection"
+                } else {
+                    "Offline Mode active — click to go back online"
+                })
                 .clicked()
             {
-                self.player.set_offline_only(false);
-                self.show_toast("Offline Mode disabled — streaming restored.", ctx.input(|i| i.time));
+                if is_auto {
+                    self.player.recheck_network_now();
+                    self.show_toast("Checking internet connection...", ctx.input(|i| i.time));
+                } else {
+                    self.player.set_offline_only(false);
+                    self.show_toast("Offline Mode disabled — streaming restored.", ctx.input(|i| i.time));
+                }
             }
         }
 
@@ -3279,34 +3474,40 @@ impl FrfNativeApp {
 
     fn draw_center(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &UiSnapshot, pal: &ThemePalette, now_s: f32) {
         let offline_only = self.player.offline_only();
-        if snap.download_status.is_some() || offline_only {
+        if offline_only {
             let lang = snap.settings.language.as_str();
             ui.horizontal(|ui| {
-                if offline_only {
-                    let off_col = Color32::from_rgb(251, 191, 36);
-                    let lbl = format!("✈ {}", i18n::tr(lang, "OFFLINE"));
-                    let chip_btn = egui::Button::new(RichText::new(lbl).size(11.5).strong().color(off_col))
-                        .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 26))
-                        .stroke(Stroke::new(1.0_f32, with_alpha(off_col, 155)))
-                        .corner_radius(CornerRadius::same(99));
-                    if ui
-                        .add(chip_btn)
-                        .on_hover_text("Offline Mode active — click to turn off")
-                        .clicked()
-                    {
+                let is_auto = self.player.is_auto_offline() && !self.player.manual_offline_only();
+                let off_col = if is_auto {
+                    Color32::from_rgb(249, 115, 22)
+                } else {
+                    Color32::from_rgb(251, 191, 36)
+                };
+                let lbl = if is_auto {
+                    "⚠ NO INTERNET".to_string()
+                } else {
+                    format!("✈ {}", i18n::tr(lang, "OFFLINE"))
+                };
+                let chip_btn = egui::Button::new(RichText::new(lbl).size(11.5).strong().color(off_col))
+                    .fill(with_alpha(off_col, 26))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(off_col, 155)))
+                    .corner_radius(CornerRadius::same(99));
+                if ui
+                    .add(chip_btn)
+                    .on_hover_text(if is_auto {
+                        "No internet detected — playing buffered & downloaded songs (click to retry)"
+                    } else {
+                        "Offline Mode active — click to turn off"
+                    })
+                    .clicked()
+                {
+                    if is_auto {
+                        self.player.recheck_network_now();
+                        self.show_toast("Checking internet connection...", now_s as f64);
+                    } else {
                         self.player.set_offline_only(false);
                         self.show_toast("Offline Mode disabled — streaming restored.", now_s as f64);
                     }
-                }
-                if let Some(ref msg) = snap.download_status {
-                    egui::Frame::NONE
-                        .fill(with_alpha(pal.card, 235))
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0_f32, with_alpha(pal.highlight, 130)))
-                        .inner_margin(egui::Margin::symmetric(12, 5))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).size(12.0).color(pal.highlight));
-                        });
                 }
             });
             ui.add_space(6.0);
@@ -3409,8 +3610,12 @@ impl FrfNativeApp {
         }
 
         let mut trigger_load_more = false;
+        let compact_cards = snap.settings.compact_view || snap.settings.icon_size == "compact";
+        let large_cards = snap.settings.icon_size == "large";
+        let (card_sz, card_gap) = home_card_dims(compact_cards, large_cards);
+        let section_gap = 24.0;
         let home_scroll_out = egui::ScrollArea::vertical().id_salt("home_main_scroll").show(ui, |ui| {
-            // Profile Header with local time-of-day greeting + instant Resume pill
+            // Balanced greeting banner with avatar, library summary, and instant Resume pill
             let lang = snap.settings.language.as_str();
             let hr = crate::native_player::local_hour_now();
             let greet = match hr {
@@ -3419,73 +3624,97 @@ impl FrfNativeApp {
                 18..=22 => i18n::tr(lang, "Good evening"),
                 _ => "Late night listening",
             };
-            ui.horizontal(|ui| {
-                let (prof_rect, prof_resp) = ui.allocate_exact_size(Vec2::new(340.0, 48.0), Sense::click());
-                let av_r = Rect::from_min_size(prof_rect.left_top() + Vec2::new(0.0, 2.0), Vec2::splat(44.0));
-                let av_tex = snap
-                    .settings
-                    .profile_avatar
-                    .as_deref()
-                    .and_then(|u| self.covers.get(ctx, u))
-                    .map(|(t, _)| t);
-                if let Some(tex) = av_tex {
-                    paint_rounded_cover(ui.painter(), av_r, 22.0, Some(&tex), pal.card, pal.text_secondary);
-                } else {
-                    ui.painter().circle_filled(av_r.center(), 22.0, pal.card);
-                    let initial = snap.settings.profile_name.chars().next().unwrap_or('M').to_ascii_uppercase().to_string();
-                    ui.painter().text(av_r.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(17.0), pal.text_primary);
-                }
-                ui.painter().circle_stroke(av_r.center(), 22.0, Stroke::new(1.0_f32, pal.border));
-                ui.painter().text(
-                    Pos2::new(av_r.right() + 12.0, prof_rect.top() + 14.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{greet}, {}", snap.settings.profile_name),
-                    egui::FontId::proportional(17.0),
-                    pal.text_primary,
-                );
-                ui.painter().text(
-                    Pos2::new(av_r.right() + 12.0, prof_rect.top() + 33.0),
-                    egui::Align2::LEFT_CENTER,
-                    "View your profile",
-                    egui::FontId::proportional(12.0),
-                    pal.text_secondary,
-                );
-                if prof_resp.clicked() {
-                    self.nav = NavSection::Profile;
-                }
-                if !snap.is_playing {
-                    if let Some(ref ct) = snap.current_track {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let short_t: String = ct.title.chars().take(24).collect();
-                            let lbl = if ct.title.chars().count() > 24 {
-                                format!("▶ Resume: {short_t}...")
-                            } else {
-                                format!("▶ Resume: {short_t}")
-                            };
-                            if pill_btn(ui, &lbl, true, pal)
-                                .on_hover_text(format!("Resume {} by {}", ct.title, ct.artist))
-                                .clicked()
-                            {
-                                self.player.toggle_play();
+            egui::Frame::NONE
+                .fill(with_alpha(pal.surface, 175))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (prof_rect, prof_resp) = ui.allocate_exact_size(Vec2::new(340.0, 48.0), Sense::click());
+                        let av_r = Rect::from_min_size(prof_rect.left_top() + Vec2::new(0.0, 2.0), Vec2::splat(44.0));
+                        let av_tex = snap
+                            .settings
+                            .profile_avatar
+                            .as_deref()
+                            .and_then(|u| self.covers.get(ctx, u))
+                            .map(|(t, _)| t);
+                        if let Some(tex) = av_tex {
+                            paint_rounded_cover(ui.painter(), av_r, 22.0, Some(&tex), pal.card, pal.text_secondary);
+                        } else {
+                            ui.painter().circle_filled(av_r.center(), 22.0, pal.card);
+                            let initial = snap.settings.profile_name.chars().next().unwrap_or('M').to_ascii_uppercase().to_string();
+                            ui.painter().text(av_r.center(), egui::Align2::CENTER_CENTER, initial, egui::FontId::proportional(17.0), pal.text_primary);
+                        }
+                        ui.painter().circle_stroke(av_r.center(), 22.0, Stroke::new(1.0_f32, if prof_resp.hovered() { pal.highlight } else { pal.border }));
+                        ui.painter().text(
+                            Pos2::new(av_r.right() + 12.0, prof_rect.top() + 15.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{greet}, {}", snap.settings.profile_name),
+                            egui::FontId::proportional(17.5),
+                            pal.text_primary,
+                        );
+                        let sub_summary = if snap.tracks.is_empty() && snap.playlists.is_empty() {
+                            "View your profile".to_string()
+                        } else if snap.downloads.is_empty() {
+                            format!("{} songs · {} playlists", snap.tracks.len(), snap.playlists.len())
+                        } else {
+                            format!(
+                                "{} songs · {} playlists · {} offline",
+                                snap.tracks.len(),
+                                snap.playlists.len(),
+                                snap.downloads.len()
+                            )
+                        };
+                        ui.painter().text(
+                            Pos2::new(av_r.right() + 12.0, prof_rect.top() + 34.0),
+                            egui::Align2::LEFT_CENTER,
+                            sub_summary,
+                            egui::FontId::proportional(12.0),
+                            pal.text_secondary,
+                        );
+                        if prof_resp.on_hover_text("Open your profile").clicked() {
+                            self.nav = NavSection::Profile;
+                        }
+                        if !snap.is_playing {
+                            if let Some(ref ct) = snap.current_track {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let short_t: String = ct.title.chars().take(24).collect();
+                                    let lbl = if ct.title.chars().count() > 24 {
+                                        format!("▶ Resume: {short_t}...")
+                                    } else {
+                                        format!("▶ Resume: {short_t}")
+                                    };
+                                    if pill_btn(ui, &lbl, true, pal)
+                                        .on_hover_text(format!("Resume {} by {}", ct.title, ct.artist))
+                                        .clicked()
+                                    {
+                                        self.player.toggle_play();
+                                    }
+                                });
                             }
-                        });
-                    }
-                }
-            });
+                        }
+                    });
+                });
 
-            ui.add_space(10.0);
+            ui.add_space(section_gap - 4.0);
             let pages_count = quick_picks.len().div_ceil(8).max(1);
             if self.quick_picks_page >= pages_count {
                 self.quick_picks_page = 0;
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::tr(lang, "Quick Picks")).strong().size(28.0).color(pal.text_primary));
+                ui.label(RichText::new(i18n::tr(lang, "Quick Picks")).strong().size(22.0).color(pal.text_primary));
                 if pages_count > 1 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_btn(ui, "qp_next", Icon::ChevronRight, 30.0, 15.0, pal.text_primary, pal.card).clicked() {
+                        if icon_btn(ui, "qp_next", Icon::ChevronRight, 28.0, 14.0, pal.text_primary, pal.card).clicked() {
                             self.quick_picks_page = (self.quick_picks_page + 1) % pages_count;
                         }
-                        if icon_btn(ui, "qp_prev", Icon::ChevronLeft, 30.0, 15.0, pal.text_primary, pal.card).clicked() {
+                        ui.label(
+                            RichText::new(format!("{} / {}", self.quick_picks_page + 1, pages_count))
+                                .size(11.5)
+                                .color(pal.text_secondary),
+                        );
+                        if icon_btn(ui, "qp_prev", Icon::ChevronLeft, 28.0, 14.0, pal.text_primary, pal.card).clicked() {
                             self.quick_picks_page = (self.quick_picks_page + pages_count - 1) % pages_count;
                         }
                     });
@@ -3523,19 +3752,168 @@ impl FrfNativeApp {
             } else {
                 let start = self.quick_picks_page * 8;
                 let page_slice: Vec<Track> = quick_picks.iter().skip(start).take(8).cloned().collect();
+                let qp_gap = 12.0;
                 let avail_w = ui.available_width().max(380.0);
-                let col_w = ((avail_w - 16.0) * 0.5).max(180.0);
+                let col_w = ((avail_w - qp_gap) * 0.5).max(180.0);
                 for (r_idx, pair) in page_slice.chunks(2).enumerate() {
                     let base_idx = start + r_idx * 2;
                     ui.horizontal(|ui| {
                         for (offset, t) in pair.iter().enumerate() {
                             self.draw_quick_pick_tile(ui, ctx, snap, pal, now_s, t, &quick_picks, base_idx + offset, col_w);
                             if offset == 0 {
-                                ui.add_space(12.0);
+                                ui.add_space(qp_gap);
                             }
                         }
                     });
-                    ui.add_space(6.0);
+                    if r_idx + 1 < page_slice.chunks(2).len() {
+                        ui.add_space(8.0);
+                    }
+                }
+            }
+
+            // Prepare feed snapshot early so "Your Artists" can surface real artists right away.
+            let feed_snap = if offline_only {
+                Vec::new()
+            } else {
+                self.home_feed.lock().unwrap().clone()
+            };
+
+            // Artists shelf: ALWAYS populated from followed → most played → recently played → quick picks/feed
+            // so the home screen stays balanced even when no artists are manually followed.
+            let mut home_artists = build_home_artists(snap, &quick_picks, &feed_snap, &self.recent_search_items);
+            let photo_cache_snap = self.home_artist_photos.lock().unwrap().clone();
+            let mut to_hydrate: Vec<String> = Vec::new();
+            for item in &mut home_artists {
+                let key = item.name.to_ascii_lowercase();
+                if let Some((cached_photo, cached_bid)) = photo_cache_snap.get(&key) {
+                    if cached_photo.is_some() {
+                        item.photo_url = cached_photo.clone();
+                    }
+                    if item.browse_id.is_none() && cached_bid.is_some() {
+                        item.browse_id = cached_bid.clone();
+                    }
+                } else if !offline_only
+                    && !self.home_artist_photos_requested.contains(&key)
+                    && to_hydrate.len() < 8
+                {
+                    self.home_artist_photos_requested.insert(key);
+                    to_hydrate.push(item.name.clone());
+                }
+            }
+            if !to_hydrate.is_empty() {
+                let p = self.player.clone();
+                let cache_arc = self.home_artist_photos.clone();
+                let egui_ctx = ctx.clone();
+                self.player.runtime.spawn(async move {
+                    let mut updates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                    for name in to_hydrate {
+                        let (list, _) = p.youtube.search_artists_page(&name, None).await;
+                        let target_low = name.to_ascii_lowercase();
+                        let matched = list.into_iter().find(|a| {
+                            let an = a.name.to_ascii_lowercase();
+                            an == target_low || an.contains(&target_low) || target_low.contains(&an)
+                        });
+                        if let Some(a) = matched {
+                            let photo = (!a.thumbnail.is_empty()).then_some(a.thumbnail);
+                            let bid = (!a.id.is_empty()).then_some(a.id);
+                            updates.push((target_low, photo, bid));
+                        } else {
+                            updates.push((target_low, None, None));
+                        }
+                    }
+                    if !updates.is_empty() {
+                        let mut g = cache_arc.lock().unwrap();
+                        for (k, photo, bid) in updates {
+                            g.insert(k, (photo, bid));
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                });
+            }
+
+            if !home_artists.is_empty() {
+                ui.add_space(section_gap);
+                let art_sec_title = if !snap.followed_artists.is_empty() {
+                    "Your Artists"
+                } else {
+                    "Artists for you"
+                };
+                let mut art_off = *self.home_strip_scroll.get("home_artists").unwrap_or(&0.0);
+                let (d_off, _) = draw_home_shelf_header(
+                    ui,
+                    "home_artists",
+                    "",
+                    art_sec_title,
+                    home_artists.len() > 4,
+                    None,
+                    pal,
+                );
+                art_off = (art_off + d_off).max(0.0);
+                ui.add_space(10.0);
+                let art_card_w = (card_sz - 12.0).max(114.0);
+                let art_d = (art_card_w - 22.0).max(88.0);
+                let mut open_home_artist: Option<(String, Option<String>)> = None;
+                let art_out = egui::ScrollArea::horizontal()
+                    .id_salt("home_artists_strip")
+                    .horizontal_scroll_offset(art_off)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (ai, item) in home_artists.iter().enumerate() {
+                                ui.push_id(("home_art_it", ai, &item.name), |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(art_card_w, art_d + 46.0),
+                                        Layout::top_down(Align::Center),
+                                        |ui| {
+                                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(art_d), Sense::click());
+                                            let tex = if ui.is_rect_visible(r.expand(200.0)) {
+                                                item.photo_url
+                                                    .as_deref()
+                                                    .and_then(|u| self.covers.get(ctx, u))
+                                                    .map(|(h, _)| h)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(ref img) = tex {
+                                                paint_rounded_cover(ui.painter(), r, art_d * 0.5, Some(img), pal.card, pal.text_secondary);
+                                            } else {
+                                                ui.painter().circle_filled(r.center(), art_d * 0.5, pal.card);
+                                                let initial = item.name.chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
+                                                ui.painter().text(
+                                                    r.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    initial,
+                                                    egui::FontId::proportional((art_d * 0.34).round()),
+                                                    pal.highlight,
+                                                );
+                                            }
+                                            let stroke_col = if resp.hovered() {
+                                                pal.highlight
+                                            } else {
+                                                with_alpha(pal.border, 170)
+                                            };
+                                            ui.painter().circle_stroke(
+                                                r.center(),
+                                                art_d * 0.5,
+                                                Stroke::new(if resp.hovered() { 2.0_f32 } else { 1.0_f32 }, stroke_col),
+                                            );
+                                            ui.add_space(7.0);
+                                            ui.set_max_width(art_card_w - 4.0);
+                                            ui.add(egui::Label::new(RichText::new(&item.name).strong().size(13.0).color(pal.text_primary)).truncate());
+                                            ui.add(egui::Label::new(RichText::new(&item.subtitle).size(11.5).color(pal.text_secondary)).truncate());
+                                            if resp.clicked() {
+                                                open_home_artist = Some((item.name.clone(), item.browse_id.clone()));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(card_gap);
+                            }
+                        });
+                    });
+                self.home_strip_scroll.insert("home_artists".into(), art_out.state.offset.x);
+                if let Some((aname, bid)) = open_home_artist {
+                    self.open_artist_with_id(&aname, bid, ctx);
+                    return;
                 }
             }
 
@@ -3550,26 +3928,21 @@ impl FrfNativeApp {
                 recent_colls
             };
             if !visible_colls.is_empty() {
-                ui.add_space(20.0);
+                ui.add_space(section_gap);
                 let mut jbi_off = *self.home_strip_scroll.get("home_jbi_colls").unwrap_or(&0.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::tr(lang, "Jump Back In")).strong().size(22.0).color(pal.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_btn(ui, "jbi_scroll_r", Icon::ChevronRight, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                            jbi_off += 340.0;
-                        }
-                        if icon_btn(ui, "jbi_scroll_l", Icon::ChevronLeft, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                            jbi_off = (jbi_off - 340.0).max(0.0);
-                        }
-                        ui.add_space(8.0);
-                        if pill_btn(ui, i18n::tr(lang, "History"), false, pal)
-                            .on_hover_text("Open Play History Timeline")
-                            .clicked()
-                        {
-                            self.open_history_tab();
-                        }
-                    });
-                });
+                let (d_off, hist_clicked) = draw_home_shelf_header(
+                    ui,
+                    "home_jbi_colls",
+                    "",
+                    i18n::tr(lang, "Jump Back In"),
+                    visible_colls.len() > 3,
+                    Some(i18n::tr(lang, "History")),
+                    pal,
+                );
+                if hist_clicked {
+                    self.open_history_tab();
+                }
+                jbi_off = (jbi_off + d_off).max(0.0);
                 ui.add_space(10.0);
                 let mut open_recent: Option<RecentCollectionEntry> = None;
                 let jbi_out = egui::ScrollArea::horizontal()
@@ -3579,8 +3952,8 @@ impl FrfNativeApp {
                         ui.horizontal(|ui| {
                             for (ci, entry) in visible_colls.iter().enumerate() {
                                 ui.push_id(("home_jbi_c", ci, &entry.id), |ui| {
-                                    ui.allocate_ui_with_layout(Vec2::new(146.0, 200.0), Layout::top_down(Align::LEFT), |ui| {
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(146.0), Sense::click());
+                                    ui.allocate_ui_with_layout(Vec2::new(card_sz, card_sz + 48.0), Layout::top_down(Align::LEFT), |ui| {
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(card_sz), Sense::click());
                                         let tex = if ui.is_rect_visible(r.expand(220.0)) {
                                             entry
                                                 .thumbnail
@@ -3591,9 +3964,9 @@ impl FrfNativeApp {
                                             None
                                         };
                                         if let Some(ref t_art) = tex {
-                                            paint_rounded_cover(ui.painter(), r, 14.0, Some(t_art), pal.card, pal.text_secondary);
+                                            paint_rounded_cover(ui.painter(), r, 12.0, Some(t_art), pal.card, pal.text_secondary);
                                         } else {
-                                            ui.painter().rect_filled(r, CornerRadius::same(14), pal.card);
+                                            ui.painter().rect_filled(r, CornerRadius::same(12), pal.card);
                                             let ico = match entry.kind.as_str() {
                                                 "album" => Icon::Disc,
                                                 "favorites" => Icon::Heart { filled: true },
@@ -3608,7 +3981,7 @@ impl FrfNativeApp {
                                             "remote" => "ONLINE",
                                             _ => "MIX",
                                         };
-                                        let kb = Rect::from_min_size(r.left_top() + Vec2::splat(8.0), Vec2::new(62.0, 19.0));
+                                        let kb = Rect::from_min_size(r.left_top() + Vec2::splat(8.0), Vec2::new(60.0, 18.0));
                                         ui.painter().rect_filled(kb, CornerRadius::same(9), Color32::from_black_alpha(185));
                                         ui.painter().text(
                                             kb.center(),
@@ -3620,72 +3993,27 @@ impl FrfNativeApp {
                                         if resp.hovered() {
                                             ui.painter().rect_stroke(
                                                 r,
-                                                CornerRadius::same(14),
+                                                CornerRadius::same(12),
                                                 Stroke::new(1.5_f32, with_alpha(pal.highlight, 185)),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
                                         ui.add_space(6.0);
-                                        ui.set_max_width(146.0);
+                                        ui.set_max_width(card_sz);
                                         ui.add(egui::Label::new(RichText::new(&entry.title).strong().size(13.5).color(pal.text_primary)).truncate());
-                                        ui.add(egui::Label::new(RichText::new(&entry.subtitle).size(11.5).color(pal.text_secondary)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&entry.subtitle).size(12.0).color(pal.text_secondary)).truncate());
                                         if resp.clicked() {
                                             open_recent = Some(entry.clone());
                                         }
                                     });
                                 });
-                                ui.add_space(12.0);
+                                ui.add_space(card_gap);
                             }
                         });
                     });
                 self.home_strip_scroll.insert("home_jbi_colls".into(), jbi_out.state.offset.x);
                 if let Some(rc) = open_recent {
                     self.open_recent_collection(&rc, snap, ctx);
-                    return;
-                }
-            }
-
-            // Followed Artists shelf (quick jump to favorite artists)
-            if !snap.followed_artists.is_empty() {
-                ui.add_space(20.0);
-                ui.label(RichText::new(i18n::tr(lang, "Followed Artists")).strong().size(22.0).color(pal.text_primary));
-                ui.add_space(10.0);
-                let mut open_followed: Option<String> = None;
-                egui::ScrollArea::horizontal().id_salt("home_followed_artists").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (fi, fa) in snap.followed_artists.iter().enumerate() {
-                            let photo_url = fa.photo.as_deref().or_else(|| {
-                                snap.track_store
-                                    .values()
-                                    .find(|t| t.artist.eq_ignore_ascii_case(&fa.name))
-                                    .and_then(|t| t.cover_url.as_deref())
-                            });
-                            ui.push_id(("home_fa", fi, &fa.name), |ui| {
-                                ui.allocate_ui_with_layout(Vec2::new(104.0, 134.0), Layout::top_down(Align::Center), |ui| {
-                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::click());
-                                    let tex = if ui.is_rect_visible(r.expand(200.0)) {
-                                        photo_url.and_then(|u| self.covers.get(ctx, u)).map(|(h, _)| h)
-                                    } else {
-                                        None
-                                    };
-                                    paint_rounded_cover(ui.painter(), r, 48.0, tex.as_ref(), pal.card, pal.text_secondary);
-                                    if resp.hovered() {
-                                        ui.painter().circle_stroke(r.center(), 48.0, Stroke::new(2.0_f32, pal.highlight));
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.set_max_width(102.0);
-                                    ui.add(egui::Label::new(RichText::new(&fa.name).strong().size(12.5).color(pal.text_primary)).truncate());
-                                    if resp.clicked() {
-                                        open_followed = Some(fa.name.clone());
-                                    }
-                                });
-                            });
-                            ui.add_space(12.0);
-                        }
-                    });
-                });
-                if let Some(aname) = open_followed {
-                    self.open_artist(&aname, ctx);
                     return;
                 }
             }
@@ -3700,19 +4028,18 @@ impl FrfNativeApp {
                 mix_pool.retain(|t| self.player.is_song_available_offline(t));
             }
             if mix_pool.len() >= 4 {
-                ui.add_space(22.0);
+                ui.add_space(section_gap);
                 let mut mix_off = *self.home_strip_scroll.get("home_mixes").unwrap_or(&0.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::tr(lang, "Made for you")).strong().size(22.0).color(pal.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_btn(ui, "mix_scroll_r", Icon::ChevronRight, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                            mix_off += 340.0;
-                        }
-                        if icon_btn(ui, "mix_scroll_l", Icon::ChevronLeft, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                            mix_off = (mix_off - 340.0).max(0.0);
-                        }
-                    });
-                });
+                let (d_off, _) = draw_home_shelf_header(
+                    ui,
+                    "home_mixes",
+                    "",
+                    i18n::tr(lang, "Made for you"),
+                    true,
+                    None,
+                    pal,
+                );
+                mix_off = (mix_off + d_off).max(0.0);
                 ui.add_space(10.0);
 
                 let mut artist_buckets: BTreeMap<String, Vec<Track>> = BTreeMap::new();
@@ -3862,8 +4189,8 @@ impl FrfNativeApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (m_title, m_sub, m_tracks) in &mixes {
-                                self.draw_mix_collage_card(ui, ctx, pal, m_title, m_sub, m_tracks);
-                                ui.add_space(14.0);
+                                self.draw_mix_collage_card(ui, ctx, pal, m_title, m_sub, m_tracks, card_sz);
+                                ui.add_space(card_gap);
                             }
                         });
                     });
@@ -3876,13 +4203,13 @@ impl FrfNativeApp {
                 if let Some((_, m_artist, m_tracks)) = more_like_opt {
                     if !m_tracks.is_empty() {
                         let header = format!("More like {m_artist}");
-                        ui.add_space(22.0);
+                        ui.add_space(section_gap);
                         self.draw_shelf_section(ui, ctx, snap, pal, now_s, "more_like", "", &header, &m_tracks);
                     }
                 }
             }
 
-            // Your favorites / Your offline mixes / Recently Played + Timeline link / Most Played
+            // Your favorites / Your offline mixes / Recently Played / Most Played
             let fav_list: Vec<Track> = snap
                 .favorites
                 .iter()
@@ -3891,7 +4218,7 @@ impl FrfNativeApp {
                 .take(12)
                 .collect();
             if !fav_list.is_empty() {
-                ui.add_space(22.0);
+                ui.add_space(section_gap);
                 self.draw_shelf_section(ui, ctx, snap, pal, now_s, "home_favs", "", i18n::tr(lang, "Your favorites"), &fav_list);
             }
             let dl_list: Vec<Track> = snap
@@ -3902,7 +4229,7 @@ impl FrfNativeApp {
                 .take(12)
                 .collect();
             if !dl_list.is_empty() {
-                ui.add_space(22.0);
+                ui.add_space(section_gap);
                 self.draw_shelf_section(ui, ctx, snap, pal, now_s, "home_offline", "", i18n::tr(lang, "Your offline mixes"), &dl_list);
             }
             let recent_list: Vec<Track> = snap
@@ -3913,22 +4240,13 @@ impl FrfNativeApp {
                 .cloned()
                 .collect();
             if !recent_list.is_empty() {
-                ui.add_space(22.0);
+                ui.add_space(section_gap);
                 let sec_title = if visible_colls.is_empty() {
                     i18n::tr(lang, "Jump Back In")
                 } else {
                     i18n::tr(lang, "Recently Played")
                 };
                 self.draw_shelf_section(ui, ctx, snap, pal, now_s, "jump_back_in", "", sec_title, &recent_list);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if pill_btn(ui, &format!("{} →", i18n::tr(lang, "History")), false, pal)
-                        .on_hover_text("Open full timestamped Play History Timeline")
-                        .clicked()
-                    {
-                        self.open_history_tab();
-                    }
-                });
             }
 
             let mut top_played: Vec<(u32, Track)> = snap
@@ -3949,15 +4267,14 @@ impl FrfNativeApp {
             top_played.sort_by(|a, b| b.0.cmp(&a.0));
             if !top_played.is_empty() {
                 let top_list: Vec<Track> = top_played.into_iter().take(12).map(|(_, t)| t).collect();
-                ui.add_space(22.0);
+                ui.add_space(section_gap);
                 self.draw_shelf_section(ui, ctx, snap, pal, now_s, "most_played", "", i18n::tr(lang, "Most Played"), &top_list);
             }
 
             // YouTube Music Charts & Moods Feed Rows (hidden in Offline-Only mode)
             if !offline_only {
-                let feed = self.home_feed.lock().unwrap().clone();
-                for row in &feed {
-                    ui.add_space(22.0);
+                for row in &feed_snap {
+                    ui.add_space(section_gap);
                     self.draw_shelf_section(ui, ctx, snap, pal, now_s, &row.key, &row.subtitle, &row.title, &row.tracks);
                 }
 
@@ -3965,7 +4282,7 @@ impl FrfNativeApp {
                 let loading_more = *self.home_feed_loading_more.lock().unwrap();
                 let exhausted = *self.home_feed_exhausted.lock().unwrap();
                 if !exhausted {
-                    ui.add_space(22.0);
+                    ui.add_space(section_gap);
                     ui.vertical_centered(|ui| {
                         if loading_more {
                             ui.horizontal(|ui| {
@@ -4039,8 +4356,8 @@ impl FrfNativeApp {
     ) {
         let compact = snap.settings.compact_view || snap.settings.icon_size == "compact";
         let large = snap.settings.icon_size == "large";
-        let tile_h = if compact { 52.0 } else if large { 78.0 } else { 64.0 };
-        let art_sz = if compact { 44.0 } else if large { 70.0 } else { 56.0 };
+        let tile_h = if compact { 56.0 } else if large { 78.0 } else { 64.0 };
+        let art_sz = tile_h - 8.0;
         let is_cur = snap.current_track.as_ref().map(|c| c.id == track.id).unwrap_or(false);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, tile_h), Sense::click());
         if !ui.is_rect_visible(rect.expand(220.0)) {
@@ -4048,26 +4365,34 @@ impl FrfNativeApp {
         }
         let tex = track.cover_url.as_deref().and_then(|u| self.covers.get(ctx, u)).map(|(t, _)| t);
         if is_cur {
-            ui.painter().rect_filled(rect, CornerRadius::same(10), with_alpha(pal.surface, 220));
+            ui.painter().rect_filled(rect, CornerRadius::same(10), with_alpha(pal.surface, 225));
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, with_alpha(pal.highlight, 95)),
+                egui::StrokeKind::Inside,
+            );
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(10), with_alpha(pal.card, 200));
+            ui.painter().rect_filled(rect, CornerRadius::same(10), with_alpha(pal.card, 215));
         }
 
-        let art_rect = Rect::from_min_size(rect.left_top() + Vec2::splat(4.0), Vec2::splat(art_sz));
-        paint_rounded_cover(ui.painter(), art_rect, 10.0, tex.as_ref(), pal.card, pal.text_secondary);
+        let art_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - art_sz * 0.5), Vec2::splat(art_sz));
+        paint_rounded_cover(ui.painter(), art_rect, 9.0, tex.as_ref(), pal.card, pal.text_secondary);
         if resp.hovered() && !(is_cur && snap.is_playing) {
-            ui.painter().rect_filled(art_rect, CornerRadius::same(10), Color32::from_black_alpha(110));
+            ui.painter().rect_filled(art_rect, CornerRadius::same(9), Color32::from_black_alpha(115));
             icons::paint(ui.painter(), Icon::Play, art_rect.center(), 18.0, Color32::WHITE);
         }
 
         let text_left = art_rect.right() + 12.0;
-        let eq_space = if is_cur && snap.is_playing { 28.0 } else { 8.0 };
+        let eq_space = if is_cur && snap.is_playing { 28.0 } else { 10.0 };
         let text_w = (rect.right() - text_left - eq_space).max(40.0);
         let title_col = if is_cur { pal.highlight } else { pal.text_primary };
-        let title_g = elided_galley(ui.painter(), track.title.clone(), 14.5, title_col, text_w, 1);
-        let artist_g = elided_galley(ui.painter(), track.artist.clone(), 12.5, pal.text_secondary, text_w, 1);
-        let t_clip = Rect::from_min_size(Pos2::new(text_left, rect.top() + 12.0), Vec2::new(text_w, 20.0));
-        let a_clip = Rect::from_min_size(Pos2::new(text_left, rect.top() + 34.0), Vec2::new(text_w, 18.0));
+        let title_g = elided_galley(ui.painter(), track.title.clone(), 14.0, title_col, text_w, 1);
+        let artist_g = elided_galley(ui.painter(), track.artist.clone(), 12.0, pal.text_secondary, text_w, 1);
+        let total_text_h = title_g.size().y + 2.0 + artist_g.size().y;
+        let text_top = rect.center().y - total_text_h * 0.5;
+        let t_clip = Rect::from_min_size(Pos2::new(text_left, text_top), Vec2::new(text_w, title_g.size().y + 2.0));
+        let a_clip = Rect::from_min_size(Pos2::new(text_left, text_top + title_g.size().y + 2.0), Vec2::new(text_w, artist_g.size().y + 2.0));
         ui.painter().with_clip_rect(t_clip).galley(t_clip.left_top(), title_g, title_col);
         ui.painter().with_clip_rect(a_clip).galley(a_clip.left_top(), artist_g, pal.text_secondary);
 
@@ -4099,6 +4424,7 @@ impl FrfNativeApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_mix_collage_card(
         &mut self,
         ui: &mut Ui,
@@ -4107,30 +4433,28 @@ impl FrfNativeApp {
         title: &str,
         subtitle: &str,
         tracks: &[Track],
+        card_sz: f32,
     ) {
-        let card_w = 158.0;
-        let img_h = 166.0;
-        let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, img_h + 26.0), Sense::click());
+        let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_sz, card_sz + 48.0), Sense::click());
         if !ui.is_rect_visible(card_rect.expand(220.0)) {
             return;
         }
-        let img_rect = Rect::from_min_size(card_rect.left_top(), Vec2::new(card_w, img_h));
+        let img_rect = Rect::from_min_size(card_rect.left_top(), Vec2::splat(card_sz));
         ui.painter().rect_filled(img_rect, CornerRadius::same(12), pal.card);
 
-        let qw = card_w * 0.5;
-        let qh = img_h * 0.5;
+        let half = card_sz * 0.5;
         for (i, pos) in [
             Pos2::new(img_rect.left(), img_rect.top()),
-            Pos2::new(img_rect.left() + qw, img_rect.top()),
-            Pos2::new(img_rect.left(), img_rect.top() + qh),
-            Pos2::new(img_rect.left() + qw, img_rect.top() + qh),
+            Pos2::new(img_rect.left() + half, img_rect.top()),
+            Pos2::new(img_rect.left(), img_rect.top() + half),
+            Pos2::new(img_rect.left() + half, img_rect.top() + half),
         ]
         .iter()
         .enumerate()
         {
             let t = &tracks[i % tracks.len()];
             let tex = t.cover_url.as_deref().and_then(|u| self.covers.get(ctx, u)).map(|(h, _)| h);
-            let q_rect = Rect::from_min_size(*pos, Vec2::new(qw, qh));
+            let q_rect = Rect::from_min_size(*pos, Vec2::splat(half));
             let cr = match i {
                 0 => CornerRadius { nw: 12, ne: 0, sw: 0, se: 0 },
                 1 => CornerRadius { nw: 0, ne: 12, sw: 0, se: 0 },
@@ -4150,37 +4474,24 @@ impl FrfNativeApp {
         ui.painter().rect_stroke(
             img_rect,
             CornerRadius::same(12),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+            Stroke::new(
+                if resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                if resp.hovered() { with_alpha(pal.highlight, 185) } else { Color32::from_white_alpha(20) },
+            ),
             egui::StrokeKind::Inside,
         );
-        paint_vertical_gradient(
-            ui.painter(),
-            Rect::from_min_max(Pos2::new(img_rect.left(), img_rect.bottom() - 56.0), img_rect.right_bottom()),
-            Color32::TRANSPARENT,
-            Color32::from_black_alpha(215),
-        );
-        let title_clip = Rect::from_min_max(
-            Pos2::new(img_rect.left() + 10.0, img_rect.bottom() - 32.0),
-            Pos2::new(img_rect.right() - 8.0, img_rect.bottom() - 6.0),
-        );
-        ui.painter().with_clip_rect(title_clip).text(
-            Pos2::new(img_rect.left() + 10.0, img_rect.bottom() - 12.0),
-            egui::Align2::LEFT_BOTTOM,
-            title,
-            egui::FontId::proportional(14.5),
-            Color32::WHITE,
-        );
-        let sub_clip = Rect::from_min_max(
-            Pos2::new(card_rect.left(), img_rect.bottom() + 4.0),
-            Pos2::new(card_rect.right(), card_rect.bottom()),
-        );
-        ui.painter().with_clip_rect(sub_clip).text(
-            Pos2::new(card_rect.left(), img_rect.bottom() + 6.0),
-            egui::Align2::LEFT_TOP,
-            subtitle,
-            egui::FontId::proportional(12.5),
-            pal.text_secondary,
-        );
+        // Subtle "MIX" badge matching "ALBUM" / "PLAYLIST" in Jump Back In
+        let kb = Rect::from_min_size(img_rect.left_top() + Vec2::splat(8.0), Vec2::new(40.0, 18.0));
+        ui.painter().rect_filled(kb, CornerRadius::same(9), Color32::from_black_alpha(185));
+        ui.painter().text(kb.center(), egui::Align2::CENTER_CENTER, "MIX", egui::FontId::proportional(9.5), pal.on_dark());
+
+        // Uniform 2-line title + subtitle aligned below the square artwork (matching every other shelf card)
+        let title_g = elided_galley(ui.painter(), title.to_string(), 13.5, pal.text_primary, card_sz, 1);
+        let sub_g = elided_galley(ui.painter(), subtitle.to_string(), 12.0, pal.text_secondary, card_sz, 1);
+        let t_pos = Pos2::new(card_rect.left(), img_rect.bottom() + 6.0);
+        let s_pos = Pos2::new(card_rect.left(), img_rect.bottom() + 24.0);
+        ui.painter().galley(t_pos, title_g, pal.text_primary);
+        ui.painter().galley(s_pos, sub_g, pal.text_secondary);
 
         // Floating Save Mix button top-right
         let save_c = Pos2::new(img_rect.right() - 20.0, img_rect.top() + 20.0);
@@ -4246,23 +4557,12 @@ impl FrfNativeApp {
         list: &[Track],
     ) {
         let mut off = *self.home_strip_scroll.get(strip_id).unwrap_or(&0.0);
-        if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle.to_ascii_uppercase()).size(11.0).strong().color(pal.text_secondary));
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong().size(22.0).color(pal.text_primary));
-            if list.len() > 3 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_btn(ui, ("sh_r", strip_id), Icon::ChevronRight, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                        off += 340.0;
-                    }
-                    if icon_btn(ui, ("sh_l", strip_id), Icon::ChevronLeft, 26.0, 14.0, pal.text_primary, pal.card).clicked() {
-                        off = (off - 340.0).max(0.0);
-                    }
-                });
-            }
-        });
+        let (d_off, _) = draw_home_shelf_header(ui, strip_id, subtitle, title, list.len() > 3, None, pal);
+        off = (off + d_off).max(0.0);
         ui.add_space(10.0);
+        let compact_s = snap.settings.compact_view || snap.settings.icon_size == "compact";
+        let large_s = snap.settings.icon_size == "large";
+        let (_, gap_s) = home_card_dims(compact_s, large_s);
         let out = egui::ScrollArea::horizontal()
             .id_salt(("home_strip", strip_id))
             .horizontal_scroll_offset(off)
@@ -4270,7 +4570,7 @@ impl FrfNativeApp {
                 ui.horizontal(|ui| {
                     for (idx, t) in list.iter().enumerate() {
                         self.draw_track_card(ui, ctx, snap, pal, now_s, strip_id, t, list, idx);
-                        ui.add_space(12.0);
+                        ui.add_space(gap_s);
                     }
                 });
             });
@@ -4293,11 +4593,10 @@ impl FrfNativeApp {
         let compact = snap.settings.compact_view || snap.settings.icon_size == "compact";
         let large = snap.settings.icon_size == "large";
         let is_cur = snap.current_track.as_ref().map(|c| c.id == track.id).unwrap_or(false);
-        let card_w = if compact { 128.0 } else if large { 188.0 } else { 156.0 };
-        let art_h = if compact { 136.0 } else if large { 198.0 } else { 166.0 };
+        let (card_sz, _) = home_card_dims(compact, large);
         ui.push_id((strip_id, idx, &track.id), |ui| {
-            ui.allocate_ui_with_layout(Vec2::new(card_w, art_h + 48.0), Layout::top_down(Align::LEFT), |ui| {
-                let (art_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, art_h), Sense::click());
+            ui.allocate_ui_with_layout(Vec2::new(card_sz, card_sz + 48.0), Layout::top_down(Align::LEFT), |ui| {
+                let (art_rect, resp) = ui.allocate_exact_size(Vec2::splat(card_sz), Sense::click());
                 let visible = ui.is_rect_visible(art_rect.expand(220.0));
                 let tex = if visible {
                     track.cover_url.as_deref().and_then(|u| self.covers.get(ctx, u)).map(|(t, _)| t)
@@ -4306,22 +4605,31 @@ impl FrfNativeApp {
                 };
                 if visible {
                     paint_rounded_cover(ui.painter(), art_rect, 12.0, tex.as_ref(), pal.card, pal.text_secondary);
-                }
-
-                let badge_c = Pos2::new(art_rect.left() + 18.0, art_rect.top() + 18.0);
-                let badge_r = if resp.hovered() { 13.0 } else { 11.5 };
-                ui.painter().circle_filled(badge_c, badge_r, Color32::from_black_alpha(150));
-                ui.painter().circle_stroke(badge_c, badge_r, Stroke::new(1.2_f32, Color32::from_white_alpha(200)));
-                icons::paint(ui.painter(), Icon::Play, badge_c, 11.0, Color32::WHITE);
-
-                if is_cur && snap.is_playing {
-                    let eq_bg = Rect::from_min_size(Pos2::new(art_rect.right() - 34.0, art_rect.bottom() - 28.0), Vec2::new(26.0, 20.0));
-                    ui.painter().rect_filled(eq_bg, CornerRadius::same(6), Color32::from_black_alpha(180));
-                    paint_eq_bars(ui.painter(), eq_bg.center(), pal.on_dark(), now_s);
+                    if resp.hovered() {
+                        ui.painter().rect_stroke(
+                            art_rect,
+                            CornerRadius::same(12),
+                            Stroke::new(1.5_f32, with_alpha(pal.highlight, 185)),
+                            egui::StrokeKind::Inside,
+                        );
+                        paint_vertical_gradient(
+                            ui.painter(),
+                            Rect::from_min_max(Pos2::new(art_rect.left(), art_rect.bottom() - 48.0), art_rect.right_bottom()),
+                            Color32::TRANSPARENT,
+                            Color32::from_black_alpha(150),
+                        );
+                        let play_c = Pos2::new(art_rect.right() - 24.0, art_rect.bottom() - 24.0);
+                        ui.painter().circle_filled(play_c, 16.5, pal.highlight);
+                        icons::paint(ui.painter(), Icon::Play, play_c, 14.5, pal.text_inverse);
+                    } else if is_cur && snap.is_playing {
+                        let eq_bg = Rect::from_min_size(Pos2::new(art_rect.right() - 34.0, art_rect.bottom() - 28.0), Vec2::new(26.0, 20.0));
+                        ui.painter().rect_filled(eq_bg, CornerRadius::same(6), Color32::from_black_alpha(180));
+                        paint_eq_bars(ui.painter(), eq_bg.center(), pal.on_dark(), now_s);
+                    }
                 }
 
                 ui.add_space(6.0);
-                ui.set_max_width(card_w);
+                ui.set_max_width(card_sz);
                 ui.add(egui::Label::new(RichText::new(&track.title).strong().size(13.5).color(if is_cur { pal.highlight } else { pal.text_primary })).truncate());
                 ui.add(egui::Label::new(RichText::new(&track.artist).size(12.0).color(pal.text_secondary)).truncate());
 
@@ -4360,8 +4668,11 @@ impl FrfNativeApp {
             {
                 self.search_input.clear();
                 self.submitted_query.clear();
+                self.suggest_selected_idx = None;
                 *self.search_results.lock().unwrap() = FullSearchResults::default();
                 *self.search_loading_more.lock().unwrap() = false;
+                *self.search_artists_loading_more.lock().unwrap() = false;
+                *self.search_albums_loading_more.lock().unwrap() = false;
                 *self.search_playlists_loading_more.lock().unwrap() = false;
             }
             ui.vertical(|ui| {
@@ -4378,10 +4689,15 @@ impl FrfNativeApp {
         });
 
         if offline_only {
+            let is_auto = self.player.is_auto_offline() && !self.player.manual_offline_only();
             ui.add_space(8.0);
-            let off_col = Color32::from_rgb(251, 191, 36);
+            let off_col = if is_auto {
+                Color32::from_rgb(249, 115, 22)
+            } else {
+                Color32::from_rgb(251, 191, 36)
+            };
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 20))
+                .fill(with_alpha(off_col, 20))
                 .stroke(Stroke::new(1.0_f32, with_alpha(off_col, 130)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(12, 8))
@@ -4391,10 +4707,14 @@ impl FrfNativeApp {
                         icons::paint(ui.painter(), Icon::Plane, ir.center(), 15.0, off_col);
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(i18n::tr(lang, "Offline Mode"))
-                                    .strong()
-                                    .size(13.0)
-                                    .color(off_col),
+                                RichText::new(if is_auto {
+                                    "No Internet Connection"
+                                } else {
+                                    i18n::tr(lang, "Offline Mode")
+                                })
+                                .strong()
+                                .size(13.0)
+                                .color(off_col),
                             );
                             ui.label(
                                 RichText::new("Online search is paused. Showing downloaded & local songs in your library.")
@@ -4403,9 +4723,15 @@ impl FrfNativeApp {
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pill_btn(ui, "Go Online", true, pal).clicked() {
-                                self.player.set_offline_only(false);
-                                self.show_toast("Offline Mode disabled — streaming restored.", now_s as f64);
+                            let btn_lbl = if is_auto { "Retry" } else { "Go Online" };
+                            if pill_btn(ui, btn_lbl, true, pal).clicked() {
+                                if is_auto {
+                                    self.player.recheck_network_now();
+                                    self.show_toast("Checking internet connection...", now_s as f64);
+                                } else {
+                                    self.player.set_offline_only(false);
+                                    self.show_toast("Offline Mode disabled — streaming restored.", now_s as f64);
+                                }
                             }
                         });
                     });
@@ -4415,6 +4741,7 @@ impl FrfNativeApp {
         ui.add_space(10.0);
         let pill_w = ui.available_width().max(260.0);
         let mut edit_focused = false;
+        let mut edit_lost_focus = false;
         let mut edit_pointer = false;
         egui::Frame::NONE
             .fill(pal.surface)
@@ -4431,7 +4758,7 @@ impl FrfNativeApp {
                         Vec2::new(edit_w, 26.0),
                         egui::TextEdit::singleline(&mut self.search_input)
                             .frame(egui::Frame::NONE)
-                            .hint_text("Songs, artists, albums, playlists..."),
+                            .hint_text("Songs, artists, albums, lyrics, or paste a link..."),
                     );
                     if self.focus_search_next {
                         edit.request_focus();
@@ -4439,6 +4766,7 @@ impl FrfNativeApp {
                         self.suggestions_open = true;
                     }
                     edit_focused = edit.has_focus();
+                    edit_lost_focus = edit.lost_focus();
                     edit_pointer = edit.contains_pointer();
                     if edit.gained_focus() || edit.changed() {
                         self.suggestions_open = true;
@@ -4446,10 +4774,11 @@ impl FrfNativeApp {
                     if edit.changed() {
                         let t = ctx.input(|i| i.time);
                         self.last_suggest_at = Some(t);
+                        self.suggest_selected_idx = None;
                     }
-                    if (edit.lost_focus() || edit.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        let q = self.search_input.clone();
-                        self.trigger_search(&q, ctx);
+                    if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.suggestions_open = false;
+                        self.suggest_selected_idx = None;
                     }
                     if *self.searching.lock().unwrap() {
                         ui.spinner();
@@ -4459,17 +4788,20 @@ impl FrfNativeApp {
                         self.search_input.clear();
                         self.submitted_query.clear();
                         self.suggestions_open = false;
+                        self.suggest_selected_idx = None;
                         *self.search_results.lock().unwrap() = FullSearchResults::default();
                     }
                 });
             });
 
-        // Live Suggestions Dropdown while typing.
+        // Live Suggestions Dropdown while typing (with Arrow Up/Down + Enter keyboard nav).
         // Keep open across pointer-down focus loss so clicking a suggestion still fires `.clicked()`.
         let typed = self.search_input.trim().to_string();
         if typed.is_empty() || typed.eq_ignore_ascii_case(&self.submitted_query) {
             self.suggestions_open = false;
+            self.suggest_selected_idx = None;
         }
+        let mut enter_handled = false;
         if (edit_focused || self.suggestions_open)
             && !typed.is_empty()
             && !typed.eq_ignore_ascii_case(&self.submitted_query)
@@ -4490,14 +4822,42 @@ impl FrfNativeApp {
                     }
                 }
             }
+            combined.truncate(5);
             let previews: Vec<SearchPreviewItem> = if pq.eq_ignore_ascii_case(&typed) {
                 raw_previews
             } else {
                 Vec::new()
             };
-            if !combined.is_empty() || !previews.is_empty() {
+            let total_rows = combined.len() + previews.len();
+            if total_rows > 0 {
+                if edit_focused {
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.suggest_selected_idx = Some(match self.suggest_selected_idx {
+                            Some(cur) => (cur + 1) % total_rows,
+                            None => 0,
+                        });
+                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.suggest_selected_idx = Some(match self.suggest_selected_idx {
+                            Some(0) | None => total_rows - 1,
+                            Some(cur) => cur - 1,
+                        });
+                    }
+                }
+                if self.suggest_selected_idx.is_some_and(|idx| idx >= total_rows) {
+                    self.suggest_selected_idx = None;
+                }
                 let mut picked_sug: Option<String> = None;
                 let mut picked_preview: Option<SearchPreviewItem> = None;
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(sel) = self.suggest_selected_idx {
+                        enter_handled = true;
+                        if sel < combined.len() {
+                            picked_sug = Some(combined[sel].clone());
+                        } else if let Some(item) = previews.get(sel - combined.len()) {
+                            picked_preview = Some(item.clone());
+                        }
+                    }
+                }
                 ui.add_space(4.0);
                 let drop_resp = egui::Frame::NONE
                     .fill(pal.surface)
@@ -4506,9 +4866,10 @@ impl FrfNativeApp {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         let has_text_sugs = !combined.is_empty();
-                        for (i, s) in combined.into_iter().take(5).enumerate() {
-                            if modal_menu_row(ui, ("sug", i, &s), Icon::Search, &s, false, pal).clicked() {
-                                picked_sug = Some(s);
+                        for (i, s) in combined.iter().enumerate() {
+                            let selected = self.suggest_selected_idx == Some(i);
+                            if modal_menu_row(ui, ("sug", i, s), Icon::Search, s, selected, pal).clicked() {
+                                picked_sug = Some(s.clone());
                             }
                         }
                         if !previews.is_empty() {
@@ -4518,11 +4879,18 @@ impl FrfNativeApp {
                                 ui.add_space(2.0);
                             }
                             for (pi, item) in previews.iter().enumerate() {
+                                let row_idx = combined.len() + pi;
+                                let selected = self.suggest_selected_idx == Some(row_idx);
                                 ui.push_id(("sug_prev", pi, &item.title), |ui| {
                                     let rw = ui.available_width().max(200.0);
                                     let (rr, resp) = ui.allocate_exact_size(Vec2::new(rw, 48.0), Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(rr, CornerRadius::same(10), with_alpha(pal.card, 200));
+                                    if resp.hovered() || selected {
+                                        let bg = if selected {
+                                            with_alpha(pal.highlight, 42)
+                                        } else {
+                                            with_alpha(pal.card, 200)
+                                        };
+                                        ui.painter().rect_filled(rr, CornerRadius::same(10), bg);
                                     }
                                     let art_r = Rect::from_center_size(Pos2::new(rr.left() + 26.0, rr.center().y), Vec2::splat(36.0));
                                     let is_artist = item.browse_id.as_deref().is_some_and(|b| b.starts_with("UC"));
@@ -4558,11 +4926,13 @@ impl FrfNativeApp {
                     });
                 if let Some(s) = picked_sug {
                     self.suggestions_open = false;
+                    self.suggest_selected_idx = None;
                     self.trigger_search(&s, ctx);
                     return;
                 }
                 if let Some(item) = picked_preview {
                     self.suggestions_open = false;
+                    self.suggest_selected_idx = None;
                     if item.video_id.is_some() {
                         let artist_guess = item
                             .subtitle
@@ -4608,8 +4978,17 @@ impl FrfNativeApp {
                         || ctx.input(|i| i.key_pressed(egui::Key::Escape)))
                 {
                     self.suggestions_open = false;
+                    self.suggest_selected_idx = None;
                 }
             }
+        }
+        if !enter_handled
+            && (edit_focused || edit_lost_focus)
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !self.search_input.trim().is_empty()
+        {
+            let q = self.search_input.clone();
+            self.trigger_search(&q, ctx);
         }
 
         ui.add_space(12.0);
@@ -4811,27 +5190,69 @@ impl FrfNativeApp {
 
         let res = self.search_results.lock().unwrap().clone();
         let q_low = self.submitted_query.to_ascii_lowercase();
-        let lib_playlists: Vec<_> = snap
+
+        // Clickable spelling recovery banner ("Showing results for" / "Did you mean").
+        let correction = res
+            .showing_results_for
+            .as_deref()
+            .map(|c| ("Showing results for", c))
+            .or_else(|| res.did_you_mean.as_deref().map(|c| ("Did you mean", c)));
+        if let Some((label, corrected)) = correction {
+            if !offline_only && !corrected.eq_ignore_ascii_case(&self.submitted_query) {
+                let mut run_corrected: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{label}:")).size(12.5).color(pal.text_secondary));
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(corrected)
+                                    .size(12.5)
+                                    .strong()
+                                    .italics()
+                                    .color(pal.highlight),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        run_corrected = Some(corrected.to_string());
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(c) = run_corrected {
+                    self.trigger_search(&c, ctx);
+                    return;
+                }
+            }
+        }
+
+        // Ranked multi-word + typo-tolerant local library search.
+        let mut lib_pl_scored: Vec<(i32, _)> = snap
             .playlists
             .iter()
-            .filter(|pl| pl.name.to_ascii_lowercase().contains(&q_low))
-            .cloned()
+            .filter_map(|pl| {
+                fuzzy_lib_match_score(&q_low, &[&pl.name]).map(|s| (s, pl.clone()))
+            })
             .collect();
-        let lib_tracks: Vec<Track> = snap
+        lib_pl_scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let lib_playlists: Vec<_> = lib_pl_scored.into_iter().map(|(_, p)| p).collect();
+
+        let mut lib_trk_scored: Vec<(i32, Track)> = snap
             .track_store
             .values()
-            .filter(|t| {
-                (!offline_only || self.player.is_song_available_offline(t))
-                    && (t.title.to_ascii_lowercase().contains(&q_low)
-                        || t.artist.to_ascii_lowercase().contains(&q_low)
-                        || t.album.to_ascii_lowercase().contains(&q_low))
+            .filter(|t| !offline_only || self.player.is_song_available_offline(t))
+            .filter_map(|t| {
+                fuzzy_lib_match_score(&q_low, &[&t.title, &t.artist, &t.album])
+                    .map(|s| (s, t.clone()))
             })
-            .take(30)
-            .cloned()
             .collect();
+        lib_trk_scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        let lib_tracks: Vec<Track> = lib_trk_scored.into_iter().take(40).map(|(_, t)| t).collect();
 
         let is_searching = !offline_only && *self.searching.lock().unwrap();
         let is_loading_more = !offline_only && *self.search_loading_more.lock().unwrap();
+        let is_loading_more_art = !offline_only && *self.search_artists_loading_more.lock().unwrap();
+        let is_loading_more_alb = !offline_only && *self.search_albums_loading_more.lock().unwrap();
         let is_loading_more_pl = !offline_only && *self.search_playlists_loading_more.lock().unwrap();
         egui::ScrollArea::vertical().id_salt("search_results_list").show(ui, |ui| {
             let show_lib = matches!(self.search_mode, SearchMode::All | SearchMode::InLibrary);
@@ -4842,79 +5263,133 @@ impl FrfNativeApp {
             let show_videos = !offline_only && self.search_mode == SearchMode::Videos;
             let mut any_shown = false;
 
-            // Top Result Hero Card (Spotify / YouTube Music style) on Results tab
-            if !offline_only && self.search_mode == SearchMode::All && (!res.artists.is_empty() || !res.songs.is_empty()) {
-                let top_artist_match = res.artists.first().filter(|a| {
-                    let an = a.name.to_ascii_lowercase();
-                    !an.is_empty() && (an == q_low || an.contains(&q_low) || q_low.contains(&an))
+            // Top Result Hero Card (uses YouTube Music's real musicCardShelfRenderer when available,
+            // with fallback to the top artist/song match).
+            if !offline_only
+                && self.search_mode == SearchMode::All
+                && (res.top_result.is_some() || !res.artists.is_empty() || !res.songs.is_empty())
+            {
+                let effective_top: Option<TopResultCard> = res.top_result.clone().or_else(|| {
+                    if let Some(a) = res.artists.first().filter(|a| {
+                        let an = a.name.to_ascii_lowercase();
+                        !an.is_empty() && an == q_low
+                    }) {
+                        Some(TopResultCard::Artist(a.clone()))
+                    } else {
+                        res.songs.first().cloned().map(TopResultCard::Song)
+                    }
                 });
                 let mut opened_top_art: Option<(String, String, String)> = None;
+                let mut opened_top_col: Option<(String, String, String, String)> = None;
                 let mut played_top_song: Option<Track> = None;
                 let mut radio_top_song: Option<Track> = None;
 
-                any_shown = true;
-                ui.label(RichText::new("Top Result").strong().size(20.0));
-                ui.add_space(8.0);
-                egui::Frame::NONE
-                    .fill(pal.card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(14.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if let Some(a) = top_artist_match {
-                                let tex = self.covers.get(ctx, &a.thumbnail).map(|(h, _)| h);
-                                let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
-                                paint_rounded_cover(ui.painter(), ar, 39.0, tex.as_ref(), pal.surface, pal.text_secondary);
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new("ARTIST").size(10.5).strong().color(pal.highlight));
-                                    ui.label(RichText::new(&a.name).strong().size(21.0).color(pal.text_primary));
-                                    let sub = if a.subtitle.is_empty() { "Artist profile & top songs" } else { &a.subtitle };
-                                    ui.label(RichText::new(sub).size(12.5).color(pal.text_secondary));
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if pill_btn(ui, "View Artist", true, pal).clicked() || aresp.clicked() {
-                                            opened_top_art = Some((a.name.clone(), a.id.clone(), a.thumbnail.clone()));
-                                        }
-                                        if let Some(first_s) = res.songs.first() {
-                                            if pill_btn(ui, "Play Popular", false, pal).clicked() {
-                                                played_top_song = Some(first_s.clone());
+                if let Some(card) = effective_top {
+                    any_shown = true;
+                    ui.label(RichText::new("Top Result").strong().size(20.0));
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(14.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| match card {
+                                TopResultCard::Artist(a) => {
+                                    let tex = self.covers.get(ctx, &a.thumbnail).map(|(h, _)| h);
+                                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
+                                    paint_rounded_cover(ui.painter(), ar, 39.0, tex.as_ref(), pal.surface, pal.text_secondary);
+                                    ui.add_space(12.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("ARTIST").size(10.5).strong().color(pal.highlight));
+                                        ui.label(RichText::new(&a.name).strong().size(21.0).color(pal.text_primary));
+                                        let sub = if a.subtitle.is_empty() { "Artist profile & top songs" } else { &a.subtitle };
+                                        ui.label(RichText::new(sub).size(12.5).color(pal.text_secondary));
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if pill_btn(ui, "View Artist", true, pal).clicked() || aresp.clicked() {
+                                                opened_top_art = Some((a.name.clone(), a.id.clone(), a.thumbnail.clone()));
                                             }
+                                            if let Some(first_s) = res.songs.first() {
+                                                if pill_btn(ui, "Play Popular", false, pal).clicked() {
+                                                    played_top_song = Some(first_s.clone());
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                                TopResultCard::Album(al) => {
+                                    let tex = self.covers.get(ctx, &al.cover_url).map(|(h, _)| h);
+                                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
+                                    paint_rounded_cover(ui.painter(), ar, 12.0, tex.as_ref(), pal.surface, pal.text_secondary);
+                                    ui.add_space(12.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("ALBUM").size(10.5).strong().color(pal.highlight));
+                                        ui.label(RichText::new(&al.title).strong().size(20.0).color(pal.text_primary));
+                                        ui.label(RichText::new(&al.artist).size(12.5).color(pal.text_secondary));
+                                        ui.add_space(6.0);
+                                        if pill_btn(ui, "Open Album", true, pal).clicked() || aresp.clicked() {
+                                            opened_top_col = Some((al.title, al.artist, al.id, al.cover_url));
                                         }
                                     });
-                                });
-                            } else if let Some(t) = res.songs.first() {
-                                let tex = t.cover_url.as_deref().and_then(|u| self.covers.get(ctx, u)).map(|(h, _)| h);
-                                let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
-                                paint_rounded_cover(ui.painter(), ar, 12.0, tex.as_ref(), pal.surface, pal.text_secondary);
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new("TOP SONG").size(10.5).strong().color(pal.highlight));
-                                    ui.label(RichText::new(&t.title).strong().size(20.0).color(pal.text_primary));
-                                    ui.label(
-                                        RichText::new(format!("{} · {}", t.artist, format_time(t.duration)))
-                                            .size(12.5)
-                                            .color(pal.text_secondary),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if pill_btn(ui, "Play", true, pal).clicked() || aresp.clicked() {
-                                            played_top_song = Some(t.clone());
-                                        }
-                                        if t.youtube_id.is_some() && pill_btn(ui, "Start Radio", false, pal).clicked() {
-                                            radio_top_song = Some(t.clone());
+                                }
+                                TopResultCard::Playlist(pl) => {
+                                    let tex = self.covers.get(ctx, &pl.cover_url).map(|(h, _)| h);
+                                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
+                                    paint_rounded_cover(ui.painter(), ar, 12.0, tex.as_ref(), pal.surface, pal.text_secondary);
+                                    ui.add_space(12.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("PLAYLIST").size(10.5).strong().color(pal.highlight));
+                                        ui.label(RichText::new(&pl.title).strong().size(20.0).color(pal.text_primary));
+                                        let sub = if pl.song_count.is_empty() {
+                                            pl.author.clone()
+                                        } else {
+                                            format!("{} · {}", pl.author, pl.song_count)
+                                        };
+                                        ui.label(RichText::new(&sub).size(12.5).color(pal.text_secondary));
+                                        ui.add_space(6.0);
+                                        if pill_btn(ui, "Open Playlist", true, pal).clicked() || aresp.clicked() {
+                                            opened_top_col = Some((pl.title, sub, pl.browse_id, pl.cover_url));
                                         }
                                     });
-                                });
-                            }
+                                }
+                                TopResultCard::Song(t) => {
+                                    let tex = t.cover_url.as_deref().and_then(|u| self.covers.get(ctx, u)).map(|(h, _)| h);
+                                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::click());
+                                    paint_rounded_cover(ui.painter(), ar, 12.0, tex.as_ref(), pal.surface, pal.text_secondary);
+                                    ui.add_space(12.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("TOP SONG").size(10.5).strong().color(pal.highlight));
+                                        ui.label(RichText::new(&t.title).strong().size(20.0).color(pal.text_primary));
+                                        let meta = if t.duration > 0.0 {
+                                            format!("{} · {}", t.artist, format_time(t.duration))
+                                        } else {
+                                            t.artist.clone()
+                                        };
+                                        ui.label(RichText::new(meta).size(12.5).color(pal.text_secondary));
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if pill_btn(ui, "Play", true, pal).clicked() || aresp.clicked() {
+                                                played_top_song = Some(t.clone());
+                                            }
+                                            if t.youtube_id.is_some() && pill_btn(ui, "Start Radio", false, pal).clicked() {
+                                                radio_top_song = Some(t.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                            });
                         });
-                    });
-                ui.add_space(16.0);
+                    ui.add_space(16.0);
+                }
 
                 if let Some((name, id, thumb)) = opened_top_art {
                     self.record_recent_artist(&name, Some(thumb));
                     self.open_artist_with_id(&name, Some(id), ctx);
+                    return;
+                } else if let Some((t, sub, bid, cov)) = opened_top_col {
+                    let thumb = if cov.is_empty() { None } else { Some(cov) };
+                    self.open_remote_collection_with_thumb(t, sub, bid, thumb, ctx);
                     return;
                 } else if let Some(t) = played_top_song {
                     self.record_recent_track(&t);
@@ -4983,6 +5458,39 @@ impl FrfNativeApp {
                         self.record_recent_artist(&a.name, Some(a.thumbnail.clone()));
                         self.open_artist_with_id(&a.name, Some(a.id.clone()), ctx);
                         return;
+                    }
+                }
+                if self.search_mode == SearchMode::Artists {
+                    if let Some(ref tok) = res.artists_continuation {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if is_loading_more_art {
+                                ui.spinner();
+                                ui.label(RichText::new("Loading more artists...").size(12.5).color(pal.text_secondary));
+                            } else if pill_btn(ui, "Load more artists", false, pal).clicked() {
+                                *self.search_artists_loading_more.lock().unwrap() = true;
+                                let p = self.player.clone();
+                                let out = self.search_results.clone();
+                                let flag = self.search_artists_loading_more.clone();
+                                let query = self.submitted_query.clone();
+                                let token = tok.clone();
+                                let egui_ctx = ctx.clone();
+                                self.player.runtime.spawn(async move {
+                                    let (more, next_tok) = p.youtube.search_artists_page(&query, Some(&token)).await;
+                                    {
+                                        let mut g = out.lock().unwrap();
+                                        for a in more {
+                                            if !g.artists.iter().any(|e| e.id == a.id) {
+                                                g.artists.push(a);
+                                            }
+                                        }
+                                        g.artists_continuation = next_tok;
+                                    }
+                                    *flag.lock().unwrap() = false;
+                                    egui_ctx.request_repaint();
+                                });
+                            }
+                        });
                     }
                 }
                 ui.add_space(14.0);
@@ -5221,6 +5729,39 @@ impl FrfNativeApp {
                         }
                     });
                 });
+                if self.search_mode == SearchMode::Albums {
+                    if let Some(ref tok) = res.albums_continuation {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if is_loading_more_alb {
+                                ui.spinner();
+                                ui.label(RichText::new("Loading more albums...").size(12.5).color(pal.text_secondary));
+                            } else if pill_btn(ui, "Load more albums", false, pal).clicked() {
+                                *self.search_albums_loading_more.lock().unwrap() = true;
+                                let p = self.player.clone();
+                                let out = self.search_results.clone();
+                                let flag = self.search_albums_loading_more.clone();
+                                let query = self.submitted_query.clone();
+                                let token = tok.clone();
+                                let egui_ctx = ctx.clone();
+                                self.player.runtime.spawn(async move {
+                                    let (more, next_tok) = p.youtube.search_albums_page(&query, Some(&token)).await;
+                                    {
+                                        let mut g = out.lock().unwrap();
+                                        for al in more {
+                                            if !g.albums.iter().any(|e| e.id == al.id) {
+                                                g.albums.push(al);
+                                            }
+                                        }
+                                        g.albums_continuation = next_tok;
+                                    }
+                                    *flag.lock().unwrap() = false;
+                                    egui_ctx.request_repaint();
+                                });
+                            }
+                        });
+                    }
+                }
                 if let Some((t, sub, bid, cov)) = open_alb {
                     let thumb = if cov.is_empty() { None } else { Some(cov) };
                     self.open_remote_collection_with_thumb(t, sub, bid, thumb, ctx);
@@ -6380,21 +6921,7 @@ impl FrfNativeApp {
                     if let Some(existing) = snap.track_store.get(&e.song_id) {
                         existing.clone()
                     } else {
-                        let yt_id = e
-                            .song_id
-                            .strip_prefix("yt_")
-                            .map(str::to_string)
-                            .or_else(|| {
-                                if e.song_id.len() == 11
-                                    && e.song_id
-                                        .chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                                {
-                                    Some(e.song_id.clone())
-                                } else {
-                                    None
-                                }
-                            });
+                        let yt_id = extract_history_youtube_id(&e.song_id);
                         Track {
                             id: e.song_id.clone(),
                             title: e.title.clone(),
@@ -8397,7 +8924,7 @@ impl FrfNativeApp {
             }
 
             ui.add_space(10.0);
-            let mut offline_top = self.player.offline_only();
+            let mut offline_top = self.player.manual_offline_only();
             egui::Frame::NONE
                 .fill(pal.surface)
                 .stroke(Stroke::new(
@@ -8941,8 +9468,10 @@ impl FrfNativeApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for (mins, lbl) in [(0, "Off"), (15, "15 min"), (30, "30 min"), (60, "60 min"), (-1, "End of song")] {
-                        if pill_btn(ui, lbl, snap.settings.sleep_timer_minutes == mins, pal).clicked() {
-                            self.player.set_sleep_timer(mins);
+                        let act = snap.settings.sleep_timer_minutes == mins;
+                        if pill_btn(ui, lbl, act, pal).clicked() {
+                            let next = if act && mins != 0 { 0 } else { mins };
+                            self.player.set_sleep_timer(next);
                         }
                     }
                 });
@@ -8952,7 +9481,7 @@ impl FrfNativeApp {
                 }
 
                 ui.add_space(14.0);
-                let mut cur_speed = snap.settings.playback_speed;
+                let mut cur_speed = self.pending_speed_slider.unwrap_or(snap.settings.playback_speed);
                 ui.label(
                     RichText::new(format!(
                         "{} • {cur_speed:.2}×",
@@ -8965,23 +9494,32 @@ impl FrfNativeApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for &(sp, lbl) in &[(0.5f32, "0.5×"), (0.75, "0.75×"), (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×")] {
-                        if pill_btn(ui, lbl, (cur_speed - sp).abs() < 0.02, pal).clicked() {
+                        if pill_btn(ui, lbl, (snap.settings.playback_speed - sp).abs() < 0.02, pal).clicked() {
+                            self.pending_speed_slider = None;
                             self.player.update_settings_with(|s| s.playback_speed = sp);
                         }
                     }
                 });
                 ui.add_space(6.0);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut cur_speed, 0.5..=2.0)
-                            .step_by(0.05)
-                            .suffix("×")
-                            .text("Fine speed"),
-                    )
-                    .changed()
-                {
+                let sp_resp = ui.add(
+                    egui::Slider::new(&mut cur_speed, 0.5..=2.0)
+                        .step_by(0.05)
+                        .suffix("×")
+                        .text("Fine speed"),
+                );
+                if sp_resp.changed() {
                     let snapped = (cur_speed * 20.0).round() / 20.0;
-                    self.player.update_settings_with(|s| s.playback_speed = snapped);
+                    if sp_resp.dragged() {
+                        self.pending_speed_slider = Some(snapped);
+                    } else {
+                        self.pending_speed_slider = None;
+                        self.player.update_settings_with(|s| s.playback_speed = snapped);
+                    }
+                }
+                if sp_resp.drag_stopped() {
+                    if let Some(snapped) = self.pending_speed_slider.take() {
+                        self.player.update_settings_with(|s| s.playback_speed = snapped);
+                    }
                 }
                 let mut keep_pitch = self.player.preserve_pitch();
                 if setting_switch_row(
@@ -9045,7 +9583,7 @@ impl FrfNativeApp {
                 }
             }
             SettingsSection::Downloads => {
-                let mut offline_dl = self.player.offline_only();
+                let mut offline_dl = self.player.manual_offline_only();
                 if setting_switch_row(
                     ui,
                     "sw_offline_dl",
@@ -10332,14 +10870,6 @@ impl FrfNativeApp {
             if snap.is_resolving {
                 ui.spinner();
             }
-            if let Some(ref sl) = snap.sleep_label {
-                if pill_btn(ui, &format!("⏱ {sl} ×"), true, pal)
-                    .on_hover_text("Click to cancel sleep timer")
-                    .clicked()
-                {
-                    self.player.set_sleep_timer(0);
-                }
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_btn(ui, "hide_player_panel", Icon::PanelRightClose, 28.0, 15.0, pal.text_secondary, pal.card)
                     .on_hover_text("Hide player panel")
@@ -10410,38 +10940,57 @@ impl FrfNativeApp {
             1.0_f32
         } else {
             let elapsed = (now_s as f64 - self.cover_pop_at).max(0.0) as f32;
-            let pop_p = (elapsed / 0.32).clamp(0.0, 1.0);
+            let pop_p = (elapsed / 0.18).clamp(0.0, 1.0);
             if pop_p < 1.0 {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                // 30 FPS transition avoids saturating the software rasterizer on track switch.
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
             let pop_e = 1.0 - (1.0 - pop_p).powi(3);
-            let lift = ctx.animate_bool(Id::new("np_cover_play_lift"), snap.is_playing);
-            (0.92 + 0.08 * pop_e) * (0.97 + 0.03 * lift)
+            0.94 + 0.06 * pop_e
         };
-        let vinyl_radius = (ui.available_width() * 0.37).clamp(72.0, 114.0);
-        let (disc_rect, disc_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), vinyl_radius * 2.15), Sense::click());
+        let avail_panel_w = ui.available_width().max(180.0);
+        let vinyl_radius = (avail_panel_w * 0.36).clamp(68.0, 108.0);
+        let art_box_h = vinyl_radius * 2.24;
+        let (disc_rect, disc_resp) = ui.allocate_exact_size(Vec2::new(avail_panel_w, art_box_h), Sense::click());
         let halo_color = art_pal.map(|a| a.accent).unwrap_or(pal.highlight);
         if self.square_cover_art {
-            let breathe = if snap.is_playing && !snap.settings.reduced_motion {
-                (now_s * 2.2).sin() * 0.5 + 0.5
-            } else {
-                0.0
-            };
-            let side = vinyl_radius * 1.95 * cover_anim_scale;
+            // Constant crisp square geometry during steady playback avoids expensive per-frame
+            // CPU resampling and soft-shadow overdraw.
+            let side = (vinyl_radius * 1.92 * cover_anim_scale).min(avail_panel_w - 8.0).min(art_box_h - 12.0);
             let sq = Rect::from_center_size(disc_rect.center(), Vec2::splat(side));
-            if snap.is_playing && !snap.settings.reduced_motion {
-                let glow_r = sq.expand(6.0 + breathe * 6.0);
-                ui.painter().rect_filled(glow_r, CornerRadius::same(24), with_alpha(halo_color, (26.0 + breathe * 24.0) as u8));
+            if snap.is_playing {
+                ui.painter().rect_filled(
+                    sq.expand(4.0),
+                    CornerRadius::same(21),
+                    with_alpha(halo_color, 34),
+                );
             }
-            paint_rounded_cover(ui.painter(), sq, 18.0, cover_tex, pal.card, pal.text_secondary);
+            paint_rounded_cover(ui.painter(), sq, 16.0, cover_tex, pal.card, pal.text_secondary);
+            ui.painter().rect_stroke(
+                sq,
+                CornerRadius::same(16),
+                Stroke::new(1.0_f32, with_alpha(if snap.is_playing { halo_color } else { pal.border }, 90)),
+                egui::StrokeKind::Inside,
+            );
         } else {
-            paint_spinning_vinyl(ui.painter(), disc_rect.center(), vinyl_radius * cover_anim_scale, self.vinyl_angle, cover_tex, halo_color, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
+            paint_spinning_vinyl(
+                ui.painter(),
+                disc_rect.center(),
+                vinyl_radius * cover_anim_scale,
+                self.vinyl_angle,
+                cover_tex,
+                halo_color,
+                pal.card,
+                pal.primary,
+                snap.is_playing,
+                now_s * 1.6,
+            );
         }
         if (now_s as f64) < self.heart_pop_until {
             let rem = ((self.heart_pop_until - now_s as f64) / 0.85).clamp(0.0, 1.0) as f32;
             let sz = 44.0 + (1.0 - rem) * 26.0;
             icons::paint(ui.painter(), Icon::Heart { filled: true }, disc_rect.center(), sz, with_alpha(pal.highlight, (rem * 245.0) as u8));
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         if disc_resp.on_hover_text("Double-click artwork to like/unlike").double_clicked() {
             let was_fav = snap.favorites.iter().any(|id| id == &ct.id);
@@ -10488,25 +11037,37 @@ impl FrfNativeApp {
                 self.open_artist(&a, ctx);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        // Perfectly centered action row (accounts dynamically for 4 vs 5 buttons with zero extra spacing drift).
+        let act_btn_sz = 28.0_f32;
+        let act_gap = 10.0_f32;
+        let act_count = if ct.youtube_id.is_some() { 5.0_f32 } else { 4.0_f32 };
+        let act_row_w = act_count * act_btn_sz + (act_count - 1.0) * act_gap;
+        let act_lead = ((ui.available_width() - act_row_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            ui.add_space(((ui.available_width() - (5.0 * 26.0 + 4.0 * 14.0)) * 0.5 - 14.0).max(0.0));
-                if icon_btn(ui, "np_fav", Icon::Heart { filled: is_fav }, 26.0, 16.0, if is_fav { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text("Like").clicked() {
-                    self.player.toggle_favorite(ct);
-                }
-                if icon_btn(ui, "np_pl", Icon::ListPlus, 26.0, 16.0, pal.text_secondary, pal.card).on_hover_text("Add to playlist").clicked() {
-                    self.playlist_picker_track = Some(ct.clone());
-                }
-                if icon_btn(ui, "np_lyrics", Icon::Mic, 26.0, 16.0, if self.show_lyrics { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text("Lyrics (L)").clicked() {
-                    self.show_lyrics = !self.show_lyrics;
-                }
-                if ct.youtube_id.is_some() && icon_btn(ui, "np_video", Icon::Video, 26.0, 16.0, pal.text_secondary, pal.card).on_hover_text("Watch video").clicked() {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(act_lead);
+            if icon_btn(ui, "np_fav", Icon::Heart { filled: is_fav }, act_btn_sz, 16.0, if is_fav { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text("Like").clicked() {
+                self.player.toggle_favorite(ct);
+            }
+            ui.add_space(act_gap);
+            if icon_btn(ui, "np_pl", Icon::ListPlus, act_btn_sz, 16.0, pal.text_secondary, pal.card).on_hover_text("Add to playlist").clicked() {
+                self.playlist_picker_track = Some(ct.clone());
+            }
+            ui.add_space(act_gap);
+            if icon_btn(ui, "np_lyrics", Icon::Mic, act_btn_sz, 16.0, if self.show_lyrics { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text("Lyrics (L)").clicked() {
+                self.show_lyrics = !self.show_lyrics;
+            }
+            if ct.youtube_id.is_some() {
+                ui.add_space(act_gap);
+                if icon_btn(ui, "np_video", Icon::Video, act_btn_sz, 16.0, pal.text_secondary, pal.card).on_hover_text("Watch video").clicked() {
                     self.watch_video(ctx, ct);
                 }
-                if icon_btn(ui, "np_more", Icon::MoreVertical, 26.0, 16.0, pal.text_secondary, pal.card).on_hover_text("More options").clicked() {
-                    self.options_track = Some((ct.clone(), None));
-                }
+            }
+            ui.add_space(act_gap);
+            if icon_btn(ui, "np_more", Icon::MoreVertical, act_btn_sz, 16.0, pal.text_secondary, pal.card).on_hover_text("More options").clicked() {
+                self.options_track = Some((ct.clone(), None));
+            }
         });
 
         self.draw_track_status_chips(ui, snap, pal, ct, now_s as f64, true);
@@ -10515,14 +11076,20 @@ impl FrfNativeApp {
         self.draw_seek_and_transport(ui, snap, pal, ct.id.as_str(), false);
 
         ui.add_space(8.0);
+        // Volume + utility icons row with exact width math so slider, percentage, and icons never overlap.
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let has_sleep = snap.sleep_label.is_some();
+            let right_count = if has_sleep { 3.0_f32 } else { 2.0_f32 };
+            let right_icons_w = right_count * 26.0 + (right_count - 1.0) * 6.0;
+            let pct_w = 34.0_f32;
             let mut vol = snap.volume;
             let mute_resp = icon_btn(ui, "np_mute", Icon::Volume { muted: vol <= 0.01 }, 24.0, 15.0, pal.text_secondary, pal.card)
                 .on_hover_text("Mute (M) — scroll to adjust volume");
             if mute_resp.clicked() {
                 self.player.set_volume(if vol <= 0.01 { 0.8 } else { 0.0 });
             }
-            let slider_w = (ui.available_width() - 96.0).max(60.0);
+            let slider_w = (ui.available_width() - pct_w - right_icons_w - 20.0).max(40.0);
             let slider_resp = ui.add_sized(Vec2::new(slider_w, 16.0), egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
             if slider_resp.changed() {
                 self.player.set_volume(vol);
@@ -10534,19 +11101,32 @@ impl FrfNativeApp {
                     self.player.set_volume((snap.volume + delta).clamp(0.0, 1.0));
                 }
             }
-            ui.label(
-                RichText::new(format!("{:.0}%", snap.volume * 100.0))
-                    .monospace()
-                    .size(10.5)
-                    .color(pal.text_secondary),
+            ui.add_sized(
+                Vec2::new(pct_w, 16.0),
+                egui::Label::new(
+                    RichText::new(format!("{:.0}%", snap.volume * 100.0))
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.text_secondary),
+                ),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let eq_col = if snap.settings.equalizer.enabled || self.eq_modal_open { pal.highlight } else { pal.text_secondary };
                 if icon_btn(ui, "np_eq", Icon::Sliders, 26.0, 15.0, eq_col, pal.card).on_hover_text("Equalizer").clicked() {
                     self.eq_modal_open = !self.eq_modal_open;
                 }
                 if icon_btn(ui, "np_pip", Icon::Pip, 26.0, 16.0, if self.show_mini { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text("Mini player (always on top)").clicked() {
                     self.show_mini = !self.show_mini;
+                }
+                if let Some(ref sl) = snap.sleep_label {
+                    if icon_btn(ui, "np_sleep_active", Icon::Timer, 26.0, 15.0, pal.highlight, pal.card)
+                        .on_hover_text(format!("Sleep timer: {sl} — click to cancel"))
+                        .clicked()
+                    {
+                        self.player.set_sleep_timer(0);
+                        self.show_toast("Sleep timer cancelled", now_s as f64);
+                    }
                 }
             });
         });
@@ -10599,24 +11179,33 @@ impl FrfNativeApp {
         pal: &ThemePalette,
         ct: &Track,
         now_s: f64,
-        include_sleep: bool,
+        sidebar_minimal: bool,
     ) {
-        let info = self.player.current_stream_info();
-        let src = self.player.current_stream_source();
+        let info = if sidebar_minimal {
+            None
+        } else {
+            self.player.current_stream_info()
+        };
+        let src = if sidebar_minimal {
+            None
+        } else {
+            self.player.current_stream_source()
+        };
         let sp = snap.settings.playback_speed;
         let has_speed = (sp - 1.0).abs() > 0.02;
         let eq = &snap.settings.equalizer;
-        let has_eq = eq.enabled
+        let has_eq = !sidebar_minimal
+            && eq.enabled
             && (eq.preset != "flat"
                 || eq.bands.iter().any(|b| b.abs() > 0.2)
                 || eq.bass_boost.abs() > 0.2
                 || eq.surround.abs() > 0.2);
-        let mono = self.player.mono_audio();
+        let mono = !sidebar_minimal && self.player.mono_audio();
         let bal = self.player.stereo_balance();
-        let has_bal = !mono && bal.abs() >= 0.04;
+        let has_bal = !sidebar_minimal && !mono && bal.abs() >= 0.04;
         let cf = snap.settings.crossfade_seconds.unwrap_or(0.0);
-        let has_cf = cf >= 0.5;
-        let has_sleep = include_sleep && snap.sleep_label.is_some();
+        let has_cf = !sidebar_minimal && cf >= 0.5;
+        let has_sleep = false;
         let has_ab = snap.ab_loop.is_some();
         let badge = info
             .as_ref()
@@ -10802,19 +11391,19 @@ impl FrfNativeApp {
         let txt_left = rect.left() + 42.0;
         let txt_w = (rect.right() - txt_left - 24.0).max(40.0);
         let line = format!("{} — {}", next.title, next.artist);
-        let galley = ui.painter().layout(
+        let galley = elided_galley(
+            ui.painter(),
             line,
-            egui::FontId::proportional(11.5),
+            11.5,
             if resp.hovered() { pal.text_primary } else { pal.text_secondary },
             txt_w,
+            1,
         );
-        let clip = Rect::from_min_size(
-            Pos2::new(txt_left, rect.center().y - 7.5),
-            Vec2::new(txt_w, 16.0),
+        ui.painter().galley(
+            Pos2::new(txt_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            pal.text_secondary,
         );
-        ui.painter()
-            .with_clip_rect(clip)
-            .galley(clip.left_top(), galley, pal.text_secondary);
         icons::paint(
             ui.painter(),
             Icon::SkipForward,
@@ -11066,7 +11655,7 @@ impl FrfNativeApp {
         }
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format_time(display_time)).size(11.5).color(pal.text_secondary));
+            ui.label(RichText::new(format_time(display_time)).monospace().size(11.0).color(pal.text_secondary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let dur_txt = if self.show_remaining_time && live_d > 0.0 {
                     format!("-{}", format_time((live_d - display_time).max(0.0)))
@@ -11075,7 +11664,7 @@ impl FrfNativeApp {
                 };
                 if ui
                     .add(
-                        egui::Label::new(RichText::new(dur_txt).size(11.5).color(pal.text_secondary))
+                        egui::Label::new(RichText::new(dur_txt).monospace().size(11.0).color(pal.text_secondary))
                             .sense(Sense::click()),
                     )
                     .on_hover_text("Click to toggle remaining / total time")
@@ -11087,9 +11676,11 @@ impl FrfNativeApp {
         });
 
         ui.add_space(6.0);
-        let group_w = if large { 340.0 } else { 216.0 };
+        // Zero item_spacing inside the transport row so button spacing and centering are exact.
+        let group_w = if large { 340.0 } else { 212.0 };
         let lead = ((ui.available_width() - group_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(lead);
             let shuf_tip = if snap.is_smart_shuffle {
                 "Smart Shuffle is on (click to turn off)"
@@ -11122,31 +11713,31 @@ impl FrfNativeApp {
                 self.show_toast(msg, ui.input(|i| i.time));
             }
             if large {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 if pill_btn(ui, "-10s", false, pal).on_hover_text("Back 10 seconds").clicked() {
                     self.player.seek_to((live_t - 10.0).max(0.0));
                 }
             }
-            ui.add_space(if large { 8.0 } else { 4.0 });
+            ui.add_space(10.0);
             if icon_btn(ui, ("tr_prev", tid, large), Icon::SkipBack, 32.0, if large { 22.0 } else { 19.0 }, pal.text_primary, pal.card).clicked() {
                 self.player.previous_track();
             }
-            ui.add_space(if large { 10.0 } else { 4.0 });
+            ui.add_space(12.0);
             let pp = if snap.is_playing { Icon::Pause } else { Icon::Play };
             if accent_circle_btn(ui, ("tr_pp", tid, large), pp, if large { 52.0 } else { 44.0 }, pal).clicked() {
                 self.player.toggle_play();
             }
-            ui.add_space(if large { 10.0 } else { 4.0 });
+            ui.add_space(12.0);
             if icon_btn(ui, ("tr_next", tid, large), Icon::SkipForward, 32.0, if large { 22.0 } else { 19.0 }, pal.text_primary, pal.card).clicked() {
                 self.player.next_track();
             }
             if large {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 if pill_btn(ui, "+10s", false, pal).on_hover_text("Forward 10 seconds").clicked() {
                     self.player.seek_to((live_t + 10.0).min(live_d.max(0.0)));
                 }
             }
-            ui.add_space(if large { 8.0 } else { 4.0 });
+            ui.add_space(if large { 8.0 } else { 10.0 });
             let rep_col = if snap.repeat_mode != RepeatMode::Off { pal.text_primary } else { pal.text_secondary };
             if icon_btn(ui, ("tr_rep", tid, large), Icon::Repeat { one: snap.repeat_mode == RepeatMode::One }, 30.0, 16.0, rep_col, pal.card).clicked() {
                 self.player.toggle_repeat_mode();
@@ -11822,37 +12413,39 @@ impl FrfNativeApp {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             ui.allocate_ui_with_layout(Vec2::new(col_w, body_h), Layout::top_down(Align::Center), |ui| {
-                let vr = (col_w * 0.31).clamp(96.0, 156.0);
-                let (dr, dr_resp) = ui.allocate_exact_size(Vec2::new(col_w, vr * 2.12), Sense::click());
+                let vr = (col_w * 0.31).clamp(96.0, 152.0);
+                let dr_h = vr * 2.24;
+                let (dr, dr_resp) = ui.allocate_exact_size(Vec2::new(col_w, dr_h), Sense::click());
                 let halo = art_pal.map(|a| a.accent).unwrap_or(pal.highlight);
                 let cover_scale = if snap.settings.reduced_motion {
                     1.0_f32
                 } else {
                     let elapsed = (now_s as f64 - self.cover_pop_at).max(0.0) as f32;
-                    let pop_p = (elapsed / 0.32).clamp(0.0, 1.0);
+                    let pop_p = (elapsed / 0.18).clamp(0.0, 1.0);
                     let pop_e = 1.0 - (1.0 - pop_p).powi(3);
-                    let lift = ctx.animate_bool(Id::new("exp_cover_play_lift"), snap.is_playing);
-                    (0.93 + 0.07 * pop_e) * (0.97 + 0.03 * lift)
+                    0.94 + 0.06 * pop_e
                 };
                 if self.square_cover_art {
-                    let breathe = if snap.is_playing && !snap.settings.reduced_motion {
-                        (now_s * 2.2).sin() * 0.5 + 0.5
-                    } else {
-                        0.0
-                    };
-                    let sq = Rect::from_center_size(dr.center(), Vec2::splat(vr * 1.95 * cover_scale));
-                    if snap.is_playing && !snap.settings.reduced_motion {
-                        ui.painter().rect_filled(sq.expand(8.0 + breathe * 8.0), CornerRadius::same(28), with_alpha(halo, (24.0 + breathe * 26.0) as u8));
+                    let side = (vr * 1.92 * cover_scale).min(col_w - 16.0).min(dr_h - 14.0);
+                    let sq = Rect::from_center_size(dr.center(), Vec2::splat(side));
+                    if snap.is_playing {
+                        ui.painter().rect_filled(sq.expand(5.0), CornerRadius::same(25), with_alpha(halo, 34));
                     }
-                    paint_rounded_cover(ui.painter(), sq, 22.0, cover_tex, pal.card, pal.text_secondary);
+                    paint_rounded_cover(ui.painter(), sq, 20.0, cover_tex, pal.card, pal.text_secondary);
+                    ui.painter().rect_stroke(
+                        sq,
+                        CornerRadius::same(20),
+                        Stroke::new(1.0_f32, with_alpha(if snap.is_playing { halo } else { pal.border }, 90)),
+                        egui::StrokeKind::Inside,
+                    );
                 } else {
-                    paint_spinning_vinyl(ui.painter(), dr.center(), vr * cover_scale, self.vinyl_angle, cover_tex, halo, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
+                    paint_spinning_vinyl(ui.painter(), dr.center(), vr * cover_scale, self.vinyl_angle, cover_tex, halo, pal.card, pal.primary, snap.is_playing, now_s * 1.6);
                 }
                 if (now_s as f64) < self.heart_pop_until {
                     let rem = ((self.heart_pop_until - now_s as f64) / 0.85).clamp(0.0, 1.0) as f32;
                     let sz = 54.0 + (1.0 - rem) * 32.0;
                     icons::paint(ui.painter(), Icon::Heart { filled: true }, dr.center(), sz, with_alpha(pal.highlight, (rem * 245.0) as u8));
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
                 }
                 if dr_resp.on_hover_text("Double-click artwork to like/unlike").double_clicked() {
                     let was_fav = snap.favorites.iter().any(|id| id == &ct.id);
@@ -12294,6 +12887,411 @@ fn elided_galley(painter: &egui::Painter, text: String, size: f32, color: Color3
     painter.layout_job(job)
 }
 
+#[derive(Clone, Debug)]
+struct HomeArtistItem {
+    name: String,
+    subtitle: String,
+    photo_url: Option<String>,
+    browse_id: Option<String>,
+}
+
+fn home_card_dims(compact: bool, large: bool) -> (f32, f32) {
+    if compact {
+        (132.0, 12.0)
+    } else if large {
+        (184.0, 16.0)
+    } else {
+        (156.0, 14.0)
+    }
+}
+
+fn draw_home_shelf_header(
+    ui: &mut Ui,
+    strip_id: &str,
+    subtitle: &str,
+    title: &str,
+    show_arrows: bool,
+    action_label: Option<&str>,
+    pal: &ThemePalette,
+) -> (f32, bool) {
+    let mut delta_x = 0.0;
+    let mut action_clicked = false;
+    if !subtitle.is_empty() {
+        ui.label(
+            RichText::new(subtitle.to_ascii_uppercase())
+                .size(11.0)
+                .strong()
+                .color(pal.text_secondary),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(21.5).color(pal.text_primary));
+        if show_arrows || action_label.is_some() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if show_arrows {
+                    if icon_btn(ui, ("sh_r", strip_id), Icon::ChevronRight, 28.0, 14.0, pal.text_primary, pal.card).clicked() {
+                        delta_x += 340.0;
+                    }
+                    if icon_btn(ui, ("sh_l", strip_id), Icon::ChevronLeft, 28.0, 14.0, pal.text_primary, pal.card).clicked() {
+                        delta_x -= 340.0;
+                    }
+                }
+                if let Some(lbl) = action_label {
+                    if show_arrows {
+                        ui.add_space(6.0);
+                    }
+                    if pill_btn(ui, lbl, false, pal).clicked() {
+                        action_clicked = true;
+                    }
+                }
+            });
+        }
+    });
+    (delta_x, action_clicked)
+}
+
+fn primary_artist_name(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .split(" feat.")
+        .next()
+        .unwrap_or("")
+        .split(" ft.")
+        .next()
+        .unwrap_or("")
+        .split(" featuring ")
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let low = cleaned.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "unknown artist" | "youtube artist" | "youtube music" | "youtube" | "various artists"
+    ) {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn build_home_artists(
+    snap: &UiSnapshot,
+    quick_picks: &[Track],
+    feed: &[HomeShelfRow],
+    recent_items: &[RecentSearchItem],
+) -> Vec<HomeArtistItem> {
+    let mut out: Vec<HomeArtistItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let cap = 14;
+
+    // 1) Followed artists first
+    for fa in &snap.followed_artists {
+        if out.len() >= cap {
+            return out;
+        }
+        let name = fa.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let fallback_photo = fa.photo.clone().or_else(|| {
+            snap.track_store
+                .values()
+                .find(|t| t.artist.to_ascii_lowercase().contains(&name.to_ascii_lowercase()))
+                .and_then(|t| t.cover_url.clone())
+        });
+        out.push(HomeArtistItem {
+            name: name.to_string(),
+            subtitle: "Followed".to_string(),
+            photo_url: fallback_photo,
+            browse_id: None,
+        });
+    }
+
+    // 2) Recently searched artists (keeps artist photo if already seen)
+    for item in recent_items {
+        if out.len() >= cap {
+            return out;
+        }
+        if item.kind != "artist" {
+            continue;
+        }
+        let Some(raw_name) = item.artist_name.as_deref() else {
+            continue;
+        };
+        let Some(name) = primary_artist_name(raw_name) else {
+            continue;
+        };
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(HomeArtistItem {
+            name,
+            subtitle: "Recent".to_string(),
+            photo_url: item.thumbnail.clone(),
+            browse_id: None,
+        });
+    }
+
+    // 3) Most played artists from listening history
+    let mut play_totals: HashMap<String, (String, u32, Option<String>)> = HashMap::new();
+    for (id, &cnt) in &snap.play_counts {
+        if cnt == 0 {
+            continue;
+        }
+        let Some(t) = snap.track_store.get(id) else {
+            continue;
+        };
+        let Some(name) = primary_artist_name(&t.artist) else {
+            continue;
+        };
+        let key = name.to_ascii_lowercase();
+        let entry = play_totals
+            .entry(key)
+            .or_insert_with(|| (name, 0, t.cover_url.clone()));
+        entry.1 += cnt;
+        if entry.2.is_none() {
+            entry.2 = t.cover_url.clone();
+        }
+    }
+    let mut sorted_plays: Vec<(String, u32, Option<String>)> = play_totals.into_values().collect();
+    sorted_plays.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (name, cnt, photo) in sorted_plays {
+        if out.len() >= cap {
+            return out;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let sub = if cnt == 1 {
+            "1 play".to_string()
+        } else {
+            format!("{cnt} plays")
+        };
+        out.push(HomeArtistItem {
+            name,
+            subtitle: sub,
+            photo_url: photo,
+            browse_id: None,
+        });
+    }
+
+    // 4) Recently played & Quick Picks & Home Feed artists so Home always shows artists
+    for t in snap.recently_played.iter() {
+        if out.len() >= cap {
+            return out;
+        }
+        let Some(name) = primary_artist_name(&t.artist) else {
+            continue;
+        };
+        if seen.insert(name.to_ascii_lowercase()) {
+            out.push(HomeArtistItem {
+                name,
+                subtitle: "Recent".to_string(),
+                photo_url: t.cover_url.clone(),
+                browse_id: None,
+            });
+        }
+    }
+    for t in quick_picks
+        .iter()
+        .chain(feed.iter().flat_map(|row| row.tracks.iter()))
+    {
+        if out.len() >= cap {
+            return out;
+        }
+        let Some(name) = primary_artist_name(&t.artist) else {
+            continue;
+        };
+        if seen.insert(name.to_ascii_lowercase()) {
+            out.push(HomeArtistItem {
+                name,
+                subtitle: "For you".to_string(),
+                photo_url: t.cover_url.clone(),
+                browse_id: None,
+            });
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SearchUrlAction {
+    ShareLink(String),
+    SpotifyPlaylist(String),
+    SpotifyTrack(String),
+    YouTubePlaylist(String),
+    YouTubeVideo(String),
+}
+
+fn extract_youtube_video_id_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let after_host = if let Some(pos) = lower.find("youtu.be/") {
+        &trimmed[pos + "youtu.be/".len()..]
+    } else if lower.contains("youtube.com/") {
+        if let Some(pos) = lower.find("/shorts/") {
+            &trimmed[pos + "/shorts/".len()..]
+        } else if let Some(qpos) = trimmed.find('?') {
+            for part in trimmed[qpos + 1..].split('&') {
+                if let Some(v) = part.strip_prefix("v=") {
+                    let id: String = v.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+                    if id.len() == 11 {
+                        return Some(id);
+                    }
+                }
+            }
+            return None;
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let id: String = after_host
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (id.len() == 11).then_some(id)
+}
+
+fn detect_search_url(raw: &str) -> Option<SearchUrlAction> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if s.starts_with("FRFPL1:")
+        || s.starts_with("FRFSG1:")
+        || low.starts_with("frfmusic://")
+        || low.contains("frf-music/share")
+    {
+        return Some(SearchUrlAction::ShareLink(s.to_string()));
+    }
+    if low.contains("open.spotify.com/playlist/") || low.starts_with("spotify:playlist:") {
+        return Some(SearchUrlAction::SpotifyPlaylist(s.to_string()));
+    }
+    if low.contains("open.spotify.com/track/") || low.starts_with("spotify:track:") {
+        return Some(SearchUrlAction::SpotifyTrack(s.to_string()));
+    }
+    if low.contains("youtube.com/playlist") || (low.contains("youtube.com/") && low.contains("list=") && !low.contains("v=")) {
+        let pl = crate::yt_native::extract_playlist_id(s);
+        if !pl.is_empty() {
+            return Some(SearchUrlAction::YouTubePlaylist(pl));
+        }
+    }
+    if let Some(vid) = extract_youtube_video_id_from_url(s) {
+        return Some(SearchUrlAction::YouTubeVideo(vid));
+    }
+    None
+}
+
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.len().abs_diff(bc.len()) > max_dist {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+            if curr[j + 1] < row_min {
+                row_min = curr[j + 1];
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[bc.len()] <= max_dist).then_some(prev[bc.len()])
+}
+
+/// Multi-word, order-independent, bounded typo-tolerant matcher for local library search.
+fn fuzzy_lib_match_score(query_low: &str, fields: &[&str]) -> Option<i32> {
+    let q = query_low.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let q_tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if q_tokens.is_empty() {
+        return None;
+    }
+
+    let fields_low: Vec<String> = fields.iter().map(|f| f.to_ascii_lowercase()).collect();
+    let mut score: i32 = 0;
+    if let Some(first) = fields_low.first() {
+        if *first == q {
+            score += 120;
+        } else if first.starts_with(&q) {
+            score += 75;
+        } else if first.contains(&q) {
+            score += 45;
+        }
+    }
+    if fields_low.iter().skip(1).any(|f| f.contains(&q)) {
+        score += 30;
+    }
+
+    let mut word_buf: Vec<&str> = Vec::new();
+    for f in &fields_low {
+        word_buf.extend(
+            f.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty()),
+        );
+    }
+
+    let mut matched = 0usize;
+    for tok in &q_tokens {
+        if fields_low.iter().any(|f| f.contains(tok)) {
+            matched += 1;
+            score += 22;
+            continue;
+        }
+        let max_dist = if tok.len() >= 7 {
+            2
+        } else if tok.len() >= 4 {
+            1
+        } else {
+            0
+        };
+        if max_dist > 0 {
+            if let Some(dist) = word_buf
+                .iter()
+                .filter_map(|w| bounded_edit_distance(tok, w, max_dist))
+                .min()
+            {
+                matched += 1;
+                score += if dist == 1 { 12 } else { 7 };
+            }
+        }
+    }
+
+    if matched == q_tokens.len() {
+        Some(score + 20)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12357,5 +13355,91 @@ mod tests {
         assert!(img.pixels.iter().filter(|c| c.a() > 0).all(|c| {
             c.r().abs_diff(c.a()) <= 1 && c.g().abs_diff(c.a()) <= 1 && c.b().abs_diff(c.a()) <= 1
         }));
+    }
+
+    #[test]
+    fn extract_history_youtube_id_handles_yt_dash_and_underscore() {
+        assert_eq!(
+            extract_history_youtube_id("yt-dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_history_youtube_id("yt_dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_history_youtube_id("dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(extract_history_youtube_id("local-1700000001"), None);
+    }
+
+    #[test]
+    fn detect_search_url_routes_share_spotify_and_youtube_links() {
+        assert!(matches!(
+            detect_search_url("FRFSG1:abc"),
+            Some(SearchUrlAction::ShareLink(_))
+        ));
+        assert!(matches!(
+            detect_search_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=xyz"),
+            Some(SearchUrlAction::SpotifyPlaylist(_))
+        ));
+        assert!(matches!(
+            detect_search_url("https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl"),
+            Some(SearchUrlAction::SpotifyTrack(_))
+        ));
+        assert_eq!(
+            detect_search_url("https://youtu.be/dQw4w9WgXcQ?t=10"),
+            Some(SearchUrlAction::YouTubeVideo("dQw4w9WgXcQ".into()))
+        );
+        assert_eq!(
+            detect_search_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"),
+            Some(SearchUrlAction::YouTubeVideo("dQw4w9WgXcQ".into()))
+        );
+        assert!(matches!(
+            detect_search_url("https://music.youtube.com/playlist?list=PL123456"),
+            Some(SearchUrlAction::YouTubePlaylist(_))
+        ));
+        assert_eq!(detect_search_url("kendrick lamar humbl"), None);
+    }
+
+    #[test]
+    fn fuzzy_lib_match_handles_multi_word_and_typos() {
+        let exact = fuzzy_lib_match_score("humble", &["HUMBLE.", "Kendrick Lamar", "DAMN."]);
+        let typo = fuzzy_lib_match_score("kenderick humbl", &["HUMBLE.", "Kendrick Lamar", "DAMN."]);
+        let reordered = fuzzy_lib_match_score("rocky doja", &["Doja", "$NOT, A$AP Rocky", ""]);
+        let unrelated = fuzzy_lib_match_score("taylor swift", &["Doja", "$NOT, A$AP Rocky", ""]);
+        assert!(exact.is_some());
+        assert!(typo.is_some());
+        assert!(reordered.is_some());
+        assert!(unrelated.is_none());
+        assert!(exact.unwrap() > typo.unwrap());
+    }
+
+    #[test]
+    fn primary_artist_name_splits_features_and_skips_placeholders() {
+        assert_eq!(
+            primary_artist_name("$NOT, A$AP Rocky").as_deref(),
+            Some("$NOT")
+        );
+        assert_eq!(
+            primary_artist_name("Drake feat. 21 Savage").as_deref(),
+            Some("Drake")
+        );
+        assert_eq!(
+            primary_artist_name("Hall & Oates").as_deref(),
+            Some("Hall & Oates")
+        );
+        assert_eq!(primary_artist_name("Unknown Artist"), None);
+        assert_eq!(primary_artist_name("YouTube Music"), None);
+    }
+
+    #[test]
+    fn home_card_dims_stay_balanced_across_density_tiers() {
+        let (c_sz, c_gap) = home_card_dims(true, false);
+        let (n_sz, n_gap) = home_card_dims(false, false);
+        let (l_sz, l_gap) = home_card_dims(false, true);
+        assert!(c_sz < n_sz && n_sz < l_sz);
+        assert!(c_gap <= n_gap && n_gap <= l_gap);
     }
 }

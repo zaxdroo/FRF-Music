@@ -92,7 +92,8 @@ struct PendingImage {
 // A phone shows fewer covers at once and has less memory to spare.
 const MAX_COVER_TEXTURES: usize = if cfg!(target_os = "android") { 36 } else { 64 };
 const MAX_LARGE_TEXTURES: usize = if cfg!(target_os = "android") { 2 } else { 3 }; // active Now Playing art + wallpaper + artist/hero banner
-const MAX_DISK_CACHE_FILES: usize = 800;
+const MAX_DISK_CACHE_FILES: usize = 350;
+const MAX_DISK_CACHE_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB SSD cover cache budget
 
 const MAX_GIF_DIM: u32 = 480;
 const MAX_GIF_FRAMES: usize = 40;
@@ -774,10 +775,14 @@ impl CoverCache {
 }
 
 fn prune_disk_cache(cache_dir: &std::path::Path) {
+    prune_disk_cache_limits(cache_dir, MAX_DISK_CACHE_FILES, MAX_DISK_CACHE_BYTES);
+}
+
+fn prune_disk_cache_limits(cache_dir: &std::path::Path, max_files: usize, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else {
         return;
     };
-    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = rd
         .flatten()
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
@@ -788,16 +793,23 @@ fn prune_disk_cache(cache_dir: &std::path::Path) {
                 .modified()
                 .or_else(|_| meta.accessed())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            Some((t, e.path()))
+            Some((t, meta.len(), e.path()))
         })
         .collect();
-    if files.len() <= MAX_DISK_CACHE_FILES {
+    let mut total_bytes: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if files.len() <= max_files && total_bytes <= max_bytes {
         return;
     }
-    files.sort_by_key(|(t, _)| *t);
-    let to_remove = files.len() - MAX_DISK_CACHE_FILES;
-    for (_, p) in files.into_iter().take(to_remove) {
-        let _ = std::fs::remove_file(p);
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut remaining = files.len();
+    for (_, len, p) in files {
+        if remaining <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(p).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
     }
 }
 
@@ -1702,19 +1714,14 @@ pub fn paint_spinning_vinyl(
     is_playing: bool,
     pulse_t: f32,
 ) {
-    // Smooth radial ambient glow halo behind the vinyl
+    // Lightweight ambient ring behind the vinyl (2 soft rings instead of 5 full-radius alpha
+    // fills — avoids overflowing parent bounds and cuts CPU software overdraw by ~65%).
     let halo_alpha = if is_playing {
-        (52.0 + 26.0 * pulse_t.sin().abs()) as u8
+        (36.0 + 16.0 * pulse_t.sin().abs()) as u8
     } else {
-        16
+        14
     };
-    for (scale, mult) in [
-        (1.30, 0.14),
-        (1.22, 0.24),
-        (1.15, 0.40),
-        (1.08, 0.65),
-        (1.03, 0.85),
-    ] {
+    for (scale, mult) in [(1.10, 0.35), (1.04, 0.72)] {
         painter.circle_filled(
             center,
             radius * scale,
@@ -1733,7 +1740,7 @@ pub fn paint_spinning_vinyl(
             (0.5, 0.5 * tex_aspect)
         };
 
-        const SEGMENTS: usize = 64;
+        const SEGMENTS: usize = 48;
         let mut mesh = Mesh::with_texture(t.id());
         let (sin_a, cos_a) = angle_rad.sin_cos();
 
@@ -1973,5 +1980,29 @@ mod tests {
 
         // 4. Corrupt bytes return None safely without panicking
         assert!(decode_gif_background(b"not a valid image", MAX_GIF_DIM, MAX_GIF_FRAMES).is_none());
+    }
+
+    #[test]
+    fn prune_disk_cache_limits_enforces_byte_budget_oldest_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "frf_covers_prune_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), vec![0u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(dir.join("b.jpg"), vec![0u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(dir.join("c.jpg"), vec![0u8; 60]).unwrap();
+
+        prune_disk_cache_limits(&dir, 10, 120);
+        assert!(!dir.join("a.jpg").exists(), "oldest file should be pruned to meet byte budget");
+        assert!(dir.join("b.jpg").exists());
+        assert!(dir.join("c.jpg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

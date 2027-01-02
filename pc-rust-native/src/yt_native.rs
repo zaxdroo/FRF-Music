@@ -12,10 +12,13 @@ use tokio::task::JoinSet;
 const YTM_API_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
 const COOLDOWN_MINS: [u64; 3] = [5, 15, 30];
 const SEARCH_CACHE_TTL_MS: u64 = 15 * 60 * 1000;
+const FULL_SEARCH_CACHE_MAX: usize = 32;
+const SUGGEST_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+const SUGGEST_CACHE_MAX: usize = 48;
 const PROBE_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CACHE_MAX: usize = 12; // ~768 KiB max RAM with 64 KiB primed initial chunks
 const ARTIST_BIO_CACHE_TTL_SECS: u64 = 7 * 86_400; // 7 days
-const ARTIST_BIO_CACHE_MAX_ENTRIES: usize = 60;
+const ARTIST_BIO_CACHE_MAX_ENTRIES: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct SearchPreviewItem {
@@ -52,12 +55,25 @@ pub struct CommunityPlaylist {
     pub browse_id: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum TopResultCard {
+    Song(Track),
+    Artist(ArtistResult),
+    Album(AlbumResult),
+    Playlist(CommunityPlaylist),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FullSearchResults {
+    pub top_result: Option<TopResultCard>,
+    pub did_you_mean: Option<String>,
+    pub showing_results_for: Option<String>,
     pub songs: Vec<Track>,
     pub songs_continuation: Option<String>,
     pub artists: Vec<ArtistResult>,
+    pub artists_continuation: Option<String>,
     pub albums: Vec<AlbumResult>,
+    pub albums_continuation: Option<String>,
     pub playlists: Vec<CommunityPlaylist>,
     pub playlists_continuation: Option<String>,
     pub videos: Vec<Track>,
@@ -323,6 +339,177 @@ fn is_playable_mp4_audio_mime(mime: &str) -> bool {
     true
 }
 
+fn collect_yt_video_renderers(
+    val: &Value,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, String, String, f64)>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    if vid.len() == 11 && seen.insert(vid.to_string()) {
+                        let title = runs_text(vr.get("title"));
+                        let channel = runs_text(vr.get("ownerText"));
+                        let dur_s = vr
+                            .pointer("/lengthText/simpleText")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_mm_ss)
+                            .unwrap_or(0.0);
+                        if !title.is_empty() {
+                            out.push((vid.to_string(), title, channel, dur_s));
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_yt_video_renderers(child, seen, out, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                collect_yt_video_renderers(child, seen, out, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn score_alt_audio_candidate(
+    orig_title: &str,
+    orig_artist: &str,
+    orig_dur: f64,
+    cand_title: &str,
+    cand_channel: &str,
+    cand_dur: f64,
+) -> i32 {
+    let t_low = orig_title.trim().to_ascii_lowercase();
+    let ct_low = cand_title.to_ascii_lowercase();
+    let ch_low = cand_channel.to_ascii_lowercase();
+    let combined = format!("{ct_low} {ch_low}");
+
+    let title_words: Vec<&str> = t_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let ct_words: Vec<&str> = ct_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if title_words.is_empty() || !title_words.iter().all(|w| ct_words.contains(w)) {
+        return -100;
+    }
+
+    let mut score = 30i32;
+    if ct_low.contains(&t_low) {
+        score += 10;
+    }
+    let artists: Vec<String> = orig_artist
+        .split([',', '&'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() >= 2)
+        .collect();
+    let comb_norm = combined.replace('$', "s");
+    if let Some(lead) = artists.first() {
+        let lead_norm = lead.replace('$', "s");
+        if !combined.contains(lead.as_str()) && !comb_norm.contains(&lead_norm) {
+            return -100;
+        }
+    }
+    let mut artist_hits = 0i32;
+    for a in &artists {
+        let a_norm = a.replace('$', "s");
+        if combined.contains(a.as_str()) || comb_norm.contains(&a_norm) {
+            artist_hits += 1;
+        }
+    }
+    score += artist_hits * 22;
+
+    // Penalize unrelated words in candidate title (e.g. "Doja Cat - URRRGE") so another song
+    // by a featured artist never masquerades as the requested track.
+    let mut allowed_words: std::collections::HashSet<String> = title_words
+        .iter()
+        .map(|w| (*w).to_string())
+        .collect();
+    for a in &artists {
+        for w in a.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            allowed_words.insert(w.replace('$', "s"));
+            allowed_words.insert(w.to_string());
+        }
+    }
+    for filler in [
+        "official", "audio", "lyric", "lyrics", "video", "music", "visualizer",
+        "ft", "feat", "featuring", "with", "prod", "by", "hq", "hd", "explicit",
+        "clean", "full", "song", "version", "album", "the", "x",
+    ] {
+        allowed_words.insert(filler.to_string());
+    }
+    let extra_words = ct_words
+        .iter()
+        .filter(|w| !allowed_words.contains(**w) && !allowed_words.contains(&w.replace('$', "s")))
+        .count();
+    if extra_words > 0 {
+        score -= (extra_words as i32) * 35;
+    }
+
+    if ct_low.contains("official audio") || ct_low.contains("(audio)") || ct_low.contains("[audio]") {
+        score += 18;
+    } else if ct_low.contains("audio") || ct_low.contains("lyrics") {
+        score += 10;
+    }
+    if ct_low.contains("official video") || ct_low.contains("music video") {
+        score -= 8;
+    }
+
+    for bad in [
+        "slowed",
+        "reverb",
+        "sped up",
+        "nightcore",
+        "karaoke",
+        "instrumental",
+        "cover",
+        "remix",
+        "reaction",
+        "type beat",
+        "8d",
+        "live",
+    ] {
+        let hit = if bad.contains(' ') {
+            ct_low.contains(bad)
+        } else {
+            ct_words.contains(&bad)
+        };
+        if !t_low.contains(bad) && hit {
+            score -= 60;
+        }
+    }
+
+    if orig_dur > 10.0 && cand_dur > 10.0 {
+        let diff = (cand_dur - orig_dur).abs();
+        if diff <= 3.0 {
+            score += 28;
+        } else if diff <= 8.0 {
+            score += 16;
+        } else if diff <= 20.0 {
+            score += 4;
+        } else if diff > 35.0 {
+            score -= 22;
+        }
+    }
+    score
+}
+
 fn now_secs() -> u64 {
     now_ms() / 1000
 }
@@ -421,16 +608,40 @@ impl ArtistBioDiskCache {
 }
 
 fn write_artist_bio_cache_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::copy(&tmp, path)?;
+    let gz_path = path.with_extension("json.gz");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes)?;
+    let gz_bytes = enc.finish()?;
+    let tmp = path.with_extension("json.gz.tmp");
+    std::fs::write(&tmp, gz_bytes)?;
+    if std::fs::rename(&tmp, &gz_path).is_err() {
+        std::fs::copy(&tmp, &gz_path)?;
         let _ = std::fs::remove_file(&tmp);
     }
+    // Remove legacy uncompressed file once the compressed copy is safely on disk.
+    if path != gz_path && path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(())
+}
+
+fn read_artist_bio_cache_str(path: &std::path::Path) -> Option<String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let gz_path = path.with_extension("json.gz");
+    if let Ok(gz_bytes) = std::fs::read(&gz_path) {
+        let mut dec = GzDecoder::new(&gz_bytes[..]);
+        let mut out = String::new();
+        if dec.read_to_string(&mut out).is_ok() {
+            return Some(out);
+        }
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 pub struct YouTubeEngine {
@@ -439,6 +650,8 @@ pub struct YouTubeEngine {
     decipher: Arc<JsDecipherWorker>,
     stream_cache: Mutex<HashMap<String, CachedStream>>,
     search_cache: Mutex<HashMap<String, (Vec<Track>, u64)>>,
+    full_search_cache: Mutex<HashMap<String, (FullSearchResults, u64)>>,
+    suggest_cache: Mutex<HashMap<String, ((Vec<String>, Vec<SearchPreviewItem>), u64)>>,
     artist_cache: Mutex<HashMap<String, (ArtistDetailData, u64)>>,
     artist_disk_cache: Mutex<ArtistBioDiskCache>,
     artist_disk_write_lock: Arc<Mutex<()>>,
@@ -461,6 +674,8 @@ impl YouTubeEngine {
             decipher,
             stream_cache: Mutex::new(HashMap::new()),
             search_cache: Mutex::new(HashMap::new()),
+            full_search_cache: Mutex::new(HashMap::new()),
+            suggest_cache: Mutex::new(HashMap::new()),
             artist_cache: Mutex::new(HashMap::new()),
             artist_disk_cache: Mutex::new(ArtistBioDiskCache::new(bio_cache_path)),
             artist_disk_write_lock: Arc::new(Mutex::new(())),
@@ -639,12 +854,13 @@ impl YouTubeEngine {
             if let Some(hit) = self.get_cached_stream(youtube_id) {
                 return Ok(hit);
             }
-            // Coalesce with any already-running prefetch/resolve for this exact video ID!
+            // Coalesce with any already-running prefetch/resolve for this exact video ID;
+            // if that background task failed, fall through and resolve fresh instead of failing playback.
             let existing_rx = self.inflight.lock().unwrap().get(youtube_id).cloned();
             if let Some(mut rx) = existing_rx {
                 if let Ok(val) = rx.wait_for(|v| v.is_some()).await {
-                    if let Some(res) = val.clone() {
-                        return res;
+                    if let Some(Ok(audio)) = val.clone() {
+                        return Ok(audio);
                     }
                 }
             }
@@ -698,8 +914,10 @@ impl YouTubeEngine {
                 let g = self.client_health.lock().unwrap();
                 rank_healthy_clients(&*g, now_ms())
             };
-            let mut set: JoinSet<(bool, Option<(Option<usize>, ResolvedAudio)>)> = JoinSet::new();
+            let mut set: JoinSet<(bool, Option<(Option<usize>, ResolvedAudio)>, Option<String>)> =
+                JoinSet::new();
             let mut direct_remaining = ordered.len();
+            let mut best_err: Option<String> = None;
 
             // Adaptive race: fire the top 2 healthiest/fastest clients (VISIONOS + backup)
             // immediately at t = 0ms; stagger remaining backups to 260ms so dead/cliffed clients aren't spammed.
@@ -732,7 +950,7 @@ impl YouTubeEngine {
                                         yt.store.record_health(cfg.name, true, ms, None);
                                         audio.initial_chunk = Some(chunk0);
                                         audio.total_len = total_len.or(audio.total_len);
-                                        return (true, Some((Some(idx), audio)));
+                                        return (true, Some((Some(idx), audio)), None);
                                     }
                                     Err(e) => {
                                         if is_auth_status_err(&e) {
@@ -761,9 +979,9 @@ impl YouTubeEngine {
                         cfg.name,
                         false,
                         t0.elapsed().as_millis() as u64,
-                        Some(last_err),
+                        Some(last_err.clone()),
                     );
-                    (true, None)
+                    (true, None, (!last_err.is_empty()).then_some(last_err))
                 });
             }
 
@@ -779,15 +997,15 @@ impl YouTubeEngine {
                         {
                             mirror.initial_chunk = Some(chunk0);
                             mirror.total_len = total_len.or(mirror.total_len);
-                            return (false, Some((None, mirror)));
+                            return (false, Some((None, mirror)), None);
                         }
                     }
-                    (false, None)
+                    (false, None, None)
                 });
             }
 
             while let Some(res) = set.join_next().await {
-                if let Ok((is_direct, maybe_audio)) = res {
+                if let Ok((is_direct, maybe_audio, err_opt)) = res {
                     if let Some((client_idx, audio)) = maybe_audio {
                         set.abort_all();
                         if let Some(idx) = client_idx {
@@ -800,6 +1018,16 @@ impl YouTubeEngine {
                         self.cache_audio(youtube_id, audio.clone());
                         return Ok(audio);
                     }
+                    if let Some(e) = err_opt {
+                        let e_low = e.to_ascii_lowercase();
+                        let better = best_err.as_deref().is_none_or(|prev| {
+                            let prev_low = prev.to_ascii_lowercase();
+                            e_low.contains("age") && !prev_low.contains("age")
+                        });
+                        if better {
+                            best_err = Some(e);
+                        }
+                    }
                     if is_direct {
                         direct_remaining = direct_remaining.saturating_sub(1);
                         if direct_remaining == 0 {
@@ -810,6 +1038,25 @@ impl YouTubeEngine {
                     }
                 }
             }
+
+            if let Some(mut mirror) = resolve_from_mirrors(&self.client, &self.store, youtube_id).await {
+                if let Ok((chunk0, total_len)) =
+                    self.probe_and_prime(&mirror.url, &mirror.user_agent, mirror.total_len).await
+                {
+                    mirror.initial_chunk = Some(chunk0);
+                    mirror.total_len = total_len.or(mirror.total_len);
+                    self.cache_audio(youtube_id, mirror.clone());
+                    return Ok(mirror);
+                }
+            }
+
+            if let Some(m) = self.is_yt_cooling_down() {
+                return Err(format!("YouTube rate-limited ({m} min cooldown); mirrors unavailable"));
+            }
+            return Err(match best_err {
+                Some(reason) => format!("No playable M4A/audio stream found ({reason})"),
+                None => "No playable M4A/audio stream found".into(),
+            });
         }
 
         if let Some(mut mirror) = resolve_from_mirrors(&self.client, &self.store, youtube_id).await {
@@ -828,6 +1075,79 @@ impl YouTubeEngine {
         } else {
             Err("No playable M4A/audio stream found".into())
         }
+    }
+
+    /// Fallback for age-restricted or unplayable primary video IDs: searches regular YouTube
+    /// for a matching audio/lyrics upload with the same title, artist, and duration, probes
+    /// the top matches, caches the winner under `failed_id`, and returns it.
+    pub async fn resolve_alternate_stream(
+        self: &Arc<Self>,
+        failed_id: &str,
+        title: &str,
+        artist: &str,
+        target_dur: f64,
+    ) -> Option<ResolvedAudio> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return None;
+        }
+        let clean_artist = artist.replace(',', " ");
+        let query = format!("{clean_title} {} audio", clean_artist.trim())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let url = format!("https://www.youtube.com/youtubei/v1/search?key={YTM_API_KEY}");
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260617.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": query
+        });
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client.post(&url).json(&body).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let data: Value = resp.json().await.ok()?;
+        let mut raw_cands: Vec<(String, String, String, f64)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_yt_video_renderers(&data, &mut seen, &mut raw_cands, 14);
+
+        let mut scored: Vec<(i32, String)> = raw_cands
+            .into_iter()
+            .filter(|(vid, _, _, _)| vid != failed_id)
+            .filter_map(|(vid, c_title, c_channel, c_dur)| {
+                let s = score_alt_audio_candidate(
+                    clean_title,
+                    artist,
+                    target_dur,
+                    &c_title,
+                    &c_channel,
+                    c_dur,
+                );
+                (s >= 25).then_some((s, vid))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (_, cand_id) in scored.into_iter().take(4) {
+            if let Ok(mut audio) = self.resolve_stream_fresh(&cand_id).await {
+                audio.source = format!("{} (alt audio)", audio.source);
+                self.cache_audio(failed_id, audio.clone());
+                return Some(audio);
+            }
+        }
+        None
     }
 
     pub fn prefetch_in_background(
@@ -1357,7 +1677,7 @@ impl YouTubeEngine {
         self.run_ytm_search_with_token(q, params).await.0
     }
 
-    async fn run_ytm_search_with_token(&self, q: &str, params: Option<&str>) -> (Vec<Track>, Option<String>) {
+    async fn run_ytm_search_raw(&self, q: &str, params: Option<&str>) -> Option<Value> {
         let mut body = json!({
             "context": {
                 "client": {
@@ -1388,12 +1708,54 @@ impl YouTubeEngine {
         )
         .await
         else {
-            return (Vec::new(), None);
+            return None;
         };
-        let Ok(data) = resp.json::<Value>().await else {
+        resp.json::<Value>().await.ok()
+    }
+
+    async fn run_ytm_search_with_token(&self, q: &str, params: Option<&str>) -> (Vec<Track>, Option<String>) {
+        let Some(data) = self.run_ytm_search_raw(q, params).await else {
             return (Vec::new(), None);
         };
         (parse_ytm_search(&data), extract_search_continuation(&data))
+    }
+
+    async fn fetch_search_continuation_raw(&self, token: &str) -> Option<Value> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let enc = encode_query_val(tok);
+        let url = format!(
+            "https://music.youtube.com/youtubei/v1/search?alt=json&key={YTM_API_KEY}&ctoken={enc}&continuation={enc}&type=next"
+        );
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20260617.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                },
+                "user": {}
+            },
+            "continuation": tok
+        });
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_millis(3500),
+            self.client
+                .post(&url)
+                .header(reqwest::header::USER_AGENT, DEFAULT_WEB_UA)
+                .header("Origin", "https://music.youtube.com")
+                .header("Referer", "https://music.youtube.com/")
+                .json(&body)
+                .send(),
+        )
+        .await
+        else {
+            return None;
+        };
+        resp.json::<Value>().await.ok()
     }
 
     pub async fn search_more_tracks(&self, token: &str) -> (Vec<Track>, Option<String>) {
@@ -1656,13 +2018,35 @@ impl YouTubeEngine {
         if q.is_empty() {
             return (Vec::new(), Vec::new());
         }
+        let cache_key = q.to_ascii_lowercase();
+        let now = now_ms();
+        {
+            let g = self.suggest_cache.lock().unwrap();
+            if let Some((cached, at)) = g.get(&cache_key) {
+                if now.saturating_sub(*at) < SUGGEST_CACHE_TTL_MS {
+                    return cached.clone();
+                }
+            }
+        }
         let Some(data) = self
             .ytm_post("music/get_search_suggestions", json!({ "input": q }), 2500)
             .await
         else {
             return (Vec::new(), Vec::new());
         };
-        parse_search_suggestions_rich(&data)
+        let parsed = parse_search_suggestions_rich(&data);
+        if !parsed.0.is_empty() || !parsed.1.is_empty() {
+            let mut g = self.suggest_cache.lock().unwrap();
+            insert_ttl_lru(
+                &mut g,
+                cache_key,
+                parsed.clone(),
+                now,
+                SUGGEST_CACHE_TTL_MS,
+                SUGGEST_CACHE_MAX,
+            );
+        }
+        parsed
     }
 
     pub async fn search_all(self: &Arc<Self>, query: &str) -> FullSearchResults {
@@ -1670,37 +2054,99 @@ impl YouTubeEngine {
         if q.is_empty() {
             return FullSearchResults::default();
         }
+        let cache_key = q.to_ascii_lowercase();
+        let now = now_ms();
+        {
+            let g = self.full_search_cache.lock().unwrap();
+            if let Some((cached, at)) = g.get(&cache_key) {
+                if now.saturating_sub(*at) < SEARCH_CACHE_TTL_MS {
+                    return cached.clone();
+                }
+            }
+        }
         let f_songs = self.run_ytm_search_with_token(&q, Some("EgWKAQIIAWoKEAkQBRAKEAMQBA=="));
-        let f_songs_fallback = self.run_ytm_search(&q, None);
-        let f_artists = self.search_artists(&q);
-        let f_albums = self.search_albums(&q);
+        let f_unfiltered = self.run_ytm_search_raw(&q, None);
+        let f_artists = self.search_artists_page(&q, None);
+        let f_albums = self.search_albums_page(&q, None);
         let f_playlists = self.search_community_playlists_page(&q, None);
         let f_videos = self.run_ytm_search_with_token(&q, Some("EgWKAQIQAWoKEAkQBRAKEAMQBA=="));
         let (
-            (mut songs, songs_continuation),
-            fallback,
-            artists,
-            albums,
+            (songs_raw, songs_continuation),
+            unfiltered_opt,
+            (artists, artists_continuation),
+            (albums, albums_continuation),
             playlists_res,
-            (videos, videos_continuation),
-        ) = tokio::join!(f_songs, f_songs_fallback, f_artists, f_albums, f_playlists, f_videos);
-        if songs.is_empty() {
-            songs = fallback;
-        }
+            (videos_raw, videos_continuation),
+        ) = tokio::join!(f_songs, f_unfiltered, f_artists, f_albums, f_playlists, f_videos);
+        let (top_result, did_you_mean, showing_results_for, fallback_songs, fallback_cont) =
+            if let Some(ref data) = unfiltered_opt {
+                let top = parse_top_result_card(data);
+                let (dym, srf) = parse_spelling_suggestion(data);
+                let fb_songs = parse_ytm_search(data);
+                let fb_cont = extract_search_continuation(data);
+                (top, dym, srf, fb_songs, fb_cont)
+            } else {
+                (None, None, None, Vec::new(), None)
+            };
+        let (songs_in, final_songs_cont) = if songs_raw.is_empty() {
+            (fallback_songs, fallback_cont)
+        } else {
+            (songs_raw, songs_continuation)
+        };
+        let songs = dedupe_and_rank_search_tracks(&q, songs_in);
+        let videos = dedupe_and_rank_search_tracks(&q, videos_raw);
         let (playlists, playlists_continuation) = playlists_res.unwrap_or_default();
-        FullSearchResults {
+        let res = FullSearchResults {
+            top_result,
+            did_you_mean,
+            showing_results_for,
             songs,
-            songs_continuation,
+            songs_continuation: final_songs_cont,
             artists,
+            artists_continuation,
             albums,
+            albums_continuation,
             playlists,
             playlists_continuation,
             videos,
             videos_continuation,
+        };
+        let has_any = res.top_result.is_some()
+            || !res.songs.is_empty()
+            || !res.artists.is_empty()
+            || !res.albums.is_empty()
+            || !res.playlists.is_empty()
+            || !res.videos.is_empty();
+        if has_any {
+            let mut g = self.full_search_cache.lock().unwrap();
+            insert_ttl_lru(
+                &mut g,
+                cache_key,
+                res.clone(),
+                now_ms(),
+                SEARCH_CACHE_TTL_MS,
+                FULL_SEARCH_CACHE_MAX,
+            );
         }
+        res
     }
 
     pub async fn search_artists(&self, query: &str) -> Vec<ArtistResult> {
+        self.search_artists_page(query, None).await.0
+    }
+
+    pub async fn search_artists_page(
+        &self,
+        query: &str,
+        continuation: Option<&str>,
+    ) -> (Vec<ArtistResult>, Option<String>) {
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(data) = self.fetch_search_continuation_raw(tok).await else {
+                return (Vec::new(), None);
+            };
+            let (entries, next_tok) = extract_continuation_entries_and_token(&data);
+            return (parse_artists_from_entries(&entries), next_tok);
+        }
         let Some(data) = self
             .ytm_post(
                 "search",
@@ -1709,38 +2155,29 @@ impl YouTubeEngine {
             )
             .await
         else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let mut out = Vec::new();
-        for entry in collect_search_entries(&data) {
-            let Some(r) = entry.get("musicResponsiveListItemRenderer") else {
-                continue;
-            };
-            let id = r
-                .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let name = runs_text(r.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"));
-            if id.is_empty() || name.is_empty() {
-                continue;
-            }
-            let subtitle = runs_text(r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"));
-            let thumb = extract_thumb(r);
-            out.push(ArtistResult {
-                id,
-                name,
-                subtitle,
-                thumbnail: thumb,
-            });
-            if out.len() >= 10 {
-                break;
-            }
-        }
-        out
+        let entries = collect_search_entries(&data);
+        let next_tok = extract_search_continuation(&data);
+        (parse_artists_from_entries(&entries), next_tok)
     }
 
     pub async fn search_albums(&self, query: &str) -> Vec<AlbumResult> {
+        self.search_albums_page(query, None).await.0
+    }
+
+    pub async fn search_albums_page(
+        &self,
+        query: &str,
+        continuation: Option<&str>,
+    ) -> (Vec<AlbumResult>, Option<String>) {
+        if let Some(tok) = continuation.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(data) = self.fetch_search_continuation_raw(tok).await else {
+                return (Vec::new(), None);
+            };
+            let (entries, next_tok) = extract_continuation_entries_and_token(&data);
+            return (parse_albums_from_entries(&entries), next_tok);
+        }
         let Some(data) = self
             .ytm_post(
                 "search",
@@ -1749,34 +2186,11 @@ impl YouTubeEngine {
             )
             .await
         else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let mut out = Vec::new();
-        for entry in collect_search_entries(&data) {
-            let Some(r) = entry.get("musicResponsiveListItemRenderer") else {
-                continue;
-            };
-            let id = r
-                .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let title = runs_text(r.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"));
-            if id.is_empty() || title.is_empty() {
-                continue;
-            }
-            let artist = runs_text(r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"));
-            out.push(AlbumResult {
-                id,
-                title,
-                artist,
-                cover_url: extract_thumb(r),
-            });
-            if out.len() >= 12 {
-                break;
-            }
-        }
-        out
+        let entries = collect_search_entries(&data);
+        let next_tok = extract_search_continuation(&data);
+        (parse_albums_from_entries(&entries), next_tok)
     }
 
     #[allow(dead_code)]
@@ -1925,7 +2339,7 @@ impl YouTubeEngine {
         let Some(path) = path_opt else {
             return;
         };
-        let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path).ok())
+        let raw = tokio::task::spawn_blocking(move || read_artist_bio_cache_str(&path))
             .await
             .ok()
             .flatten();
@@ -3005,7 +3419,11 @@ fn parse_community_playlists_page_response(
         let next_tok = extract_search_continuation(data);
         return (parse_community_playlists_from_entries(&entries), next_tok);
     }
+    let (entries, next_tok) = extract_continuation_entries_and_token(data);
+    (parse_community_playlists_from_entries(&entries), next_tok)
+}
 
+fn extract_continuation_entries_and_token(data: &Value) -> (Vec<Value>, Option<String>) {
     let mut entries = Vec::new();
     let mut next_tok: Option<String> = None;
 
@@ -3050,7 +3468,404 @@ fn parse_community_playlists_page_response(
     if next_tok.is_none() {
         next_tok = entries.iter().find_map(extract_continuation_item_token);
     }
-    (parse_community_playlists_from_entries(&entries), next_tok)
+    (entries, next_tok)
+}
+
+fn parse_artists_from_entries(entries: &[Value]) -> Vec<ArtistResult> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let Some(r) = entry.get("musicResponsiveListItemRenderer") else {
+            continue;
+        };
+        let id = r
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = runs_text(r.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"));
+        if id.is_empty() || name.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let subtitle = runs_text(r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"));
+        out.push(ArtistResult {
+            id,
+            name,
+            subtitle,
+            thumbnail: extract_thumb(r),
+        });
+    }
+    out
+}
+
+fn parse_albums_from_entries(entries: &[Value]) -> Vec<AlbumResult> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let Some(r) = entry.get("musicResponsiveListItemRenderer") else {
+            continue;
+        };
+        let id = r
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = runs_text(r.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"));
+        if id.is_empty() || title.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let artist = runs_text(r.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"));
+        out.push(AlbumResult {
+            id,
+            title,
+            artist,
+            cover_url: extract_thumb(r),
+        });
+    }
+    out
+}
+
+fn parse_spelling_suggestion(data: &Value) -> (Option<String>, Option<String>) {
+    let mut did_you_mean = None;
+    let mut showing_results_for = None;
+    let sections = data
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(|v| v.as_array());
+    let Some(sections) = sections else {
+        return (None, None);
+    };
+    for sec in sections {
+        let Some(items) = sec.pointer("/itemSectionRenderer/contents").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for it in items {
+            if did_you_mean.is_none() {
+                if let Some(dym) = it.get("didYouMeanRenderer") {
+                    let q = runs_text(dym.get("correctedQuery"));
+                    if !q.is_empty() {
+                        did_you_mean = Some(q);
+                    }
+                }
+            }
+            if showing_results_for.is_none() {
+                if let Some(srf) = it.get("showingResultsForRenderer") {
+                    let q = runs_text(srf.get("correctedQuery"));
+                    if !q.is_empty() {
+                        showing_results_for = Some(q);
+                    }
+                }
+            }
+        }
+    }
+    (did_you_mean, showing_results_for)
+}
+
+fn parse_top_result_card(data: &Value) -> Option<TopResultCard> {
+    let sections = data
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(|v| v.as_array())?;
+    let card = sections.iter().find_map(|s| s.get("musicCardShelfRenderer"))?;
+    let title = runs_text(card.get("title"));
+    if title.is_empty() {
+        return None;
+    }
+    let subtitle = runs_text(card.get("subtitle"));
+    let thumb = extract_thumb(card);
+    let nav = card
+        .pointer("/title/runs/0/navigationEndpoint")
+        .or_else(|| card.get("onTap"));
+    let browse_id = nav
+        .and_then(|n| n.pointer("/browseEndpoint/browseId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let video_id = nav
+        .and_then(|n| n.pointer("/watchEndpoint/videoId"))
+        .or_else(|| {
+            card.pointer("/buttons/0/buttonRenderer/command/watchEndpoint/videoId")
+        })
+        .or_else(|| {
+            card.pointer("/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let sub_parts: Vec<&str> = subtitle
+        .split(|c| c == '•' || c == '·')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let first_low = sub_parts.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+
+    if browse_id.starts_with("UC") || first_low == "artist" {
+        if !browse_id.is_empty() {
+            return Some(TopResultCard::Artist(ArtistResult {
+                id: browse_id,
+                name: title,
+                subtitle,
+                thumbnail: thumb,
+            }));
+        }
+    }
+    if browse_id.starts_with("MPRE")
+        || matches!(first_low.as_str(), "album" | "ep" | "single")
+    {
+        if !browse_id.is_empty() {
+            let artist_part = if sub_parts.len() > 1 {
+                sub_parts[1..].join(" · ")
+            } else {
+                subtitle.clone()
+            };
+            return Some(TopResultCard::Album(AlbumResult {
+                id: browse_id,
+                title,
+                artist: artist_part,
+                cover_url: thumb,
+            }));
+        }
+    }
+    if browse_id.starts_with("VL") || browse_id.starts_with("PL") || first_low == "playlist" {
+        if !browse_id.is_empty() {
+            let author = sub_parts
+                .get(1)
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| subtitle.clone());
+            let song_count = sub_parts
+                .get(2)
+                .map(|s| (*s).to_string())
+                .unwrap_or_default();
+            return Some(TopResultCard::Playlist(CommunityPlaylist {
+                id: browse_id.clone(),
+                title,
+                author,
+                song_count,
+                cover_url: thumb,
+                browse_id,
+            }));
+        }
+    }
+    if !video_id.is_empty() {
+        let mut artist = String::new();
+        let mut album = String::new();
+        let mut duration = 0.0;
+        let filtered_parts: Vec<&str> = sub_parts
+            .iter()
+            .copied()
+            .filter(|p| {
+                let low = p.to_ascii_lowercase();
+                !matches!(low.as_str(), "song" | "video" | "podcast" | "episode")
+                    && !low.contains("view")
+                    && !low.contains("play")
+            })
+            .collect();
+        for p in filtered_parts {
+            if duration == 0.0 {
+                if let Some(d) = parse_mm_ss(p) {
+                    duration = d;
+                    continue;
+                }
+            }
+            if artist.is_empty() {
+                artist = p.to_string();
+            } else if album.is_empty() {
+                album = p.to_string();
+            }
+        }
+        return Some(TopResultCard::Song(Track {
+            id: format!("yt-{video_id}"),
+            title,
+            artist: if artist.is_empty() {
+                "YouTube Music".to_string()
+            } else {
+                artist
+            },
+            album: if album.is_empty() {
+                "Unknown Album".to_string()
+            } else {
+                album
+            },
+            duration,
+            url: String::new(),
+            cover_url: if thumb.is_empty() { None } else { Some(thumb) },
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(video_id),
+            genre: None,
+            added_at: 0,
+        }));
+    }
+    None
+}
+
+fn tokenize_search_norm(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let abs = from + pos;
+        let end = abs + needle.len();
+        let left_ok = abs == 0
+            || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == haystack.len()
+            || !haystack.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        from = abs + 1;
+    }
+    false
+}
+
+/// Deduplicates duplicate uploads and softly re-ranks tracks for relevance while preserving
+/// YouTube Music's natural popularity order on ties.
+fn dedupe_and_rank_search_tracks(query: &str, tracks: Vec<Track>) -> Vec<Track> {
+    if tracks.is_empty() {
+        return tracks;
+    }
+    let q_low = query.trim().to_ascii_lowercase();
+    let (hint_artist, hint_title) = q_low
+        .split_once(" - ")
+        .or_else(|| q_low.split_once(" – "))
+        .or_else(|| q_low.split_once(" — "))
+        .map(|(a, t)| (Some(a.trim()), t.trim()))
+        .unwrap_or((None, q_low.as_str()));
+    let q_tokens = tokenize_search_norm(&q_low);
+    let penalty_terms = [
+        "karaoke",
+        "nightcore",
+        "slowed",
+        "reverb",
+        "8d",
+        "instrumental",
+        "sped up",
+        "tribute",
+        "cover",
+        "mashup",
+        "bass boosted",
+    ];
+    let active_penalties: Vec<&str> = penalty_terms
+        .iter()
+        .copied()
+        .filter(|term| !contains_word(&q_low, term))
+        .collect();
+
+    let mut scored: Vec<(i32, usize, Track)> = tracks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let title_low = t.title.to_ascii_lowercase();
+            let artist_low = t.artist.to_ascii_lowercase();
+            let combined = format!("{title_low} {artist_low}");
+            let title_norm = tokenize_search_norm(&title_low).join(" ");
+            let hint_norm = tokenize_search_norm(hint_title).join(" ");
+            let mut score: i32 = 0;
+
+            if !hint_norm.is_empty() {
+                if title_norm == hint_norm {
+                    score += 90;
+                } else if title_norm.starts_with(&hint_norm) {
+                    score += 45;
+                } else if title_norm.contains(&hint_norm) {
+                    score += 20;
+                }
+            }
+            if let Some(ha) = hint_artist {
+                let ha_norm = tokenize_search_norm(ha).join(" ");
+                let art_norm = tokenize_search_norm(&artist_low).join(" ");
+                if !ha_norm.is_empty() && (art_norm == ha_norm || art_norm.contains(&ha_norm)) {
+                    score += 40;
+                }
+            }
+            if !q_tokens.is_empty() {
+                let hits = q_tokens
+                    .iter()
+                    .filter(|tok| combined.contains(tok.as_str()))
+                    .count();
+                score += ((hits as i32) * 36) / (q_tokens.len() as i32);
+                if hits == q_tokens.len() {
+                    score += 24;
+                }
+                if tokenize_search_norm(&artist_low).join(" ") == q_tokens.join(" ") {
+                    score += 30;
+                }
+            }
+            for term in &active_penalties {
+                if contains_word(&title_low, term) {
+                    score -= 45;
+                }
+            }
+            if title_low.contains("lyric video") || title_low.contains("official music video") {
+                score -= 6;
+            }
+            // Gently preserve YTM's original order when scores are close.
+            score -= (idx.min(30) as i32) / 3;
+            (score, idx, t)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen_ids = HashSet::new();
+    let mut seen_sig = HashSet::new();
+    let mut out = Vec::with_capacity(scored.len());
+    for (_, _, t) in scored {
+        let id_key = t
+            .youtube_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| t.id.clone());
+        if !seen_ids.insert(id_key) {
+            continue;
+        }
+        let norm_t = tokenize_search_norm(&t.title).join(" ");
+        let lead_art = t
+            .artist
+            .split(|c| c == ',' || c == '&')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let norm_a = tokenize_search_norm(lead_art).join(" ");
+        let dur_bucket = if t.duration > 1.0 {
+            (t.duration / 3.0).round() as i64
+        } else {
+            -1
+        };
+        if !norm_t.is_empty() && !norm_a.is_empty() && dur_bucket >= 0 {
+            let sig = (norm_t, norm_a, dur_bucket);
+            if !seen_sig.insert(sig) {
+                continue;
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+fn insert_ttl_lru<V>(
+    map: &mut HashMap<String, (V, u64)>,
+    key: String,
+    val: V,
+    now: u64,
+    ttl_ms: u64,
+    max_entries: usize,
+) {
+    map.retain(|_, (_, at)| now.saturating_sub(*at) < ttl_ms);
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        if let Some(oldest_k) = map
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_k);
+        }
+    }
+    map.insert(key, (val, now));
 }
 
 fn parse_shelf_items(entries: &[Value]) -> Vec<Track> {
@@ -3395,6 +4210,46 @@ mod tests {
     }
 
     #[test]
+    fn alt_audio_candidate_scorer_prefers_matching_audio_and_rejects_wrong_songs() {
+        let s_audio = score_alt_audio_candidate(
+            "Doja",
+            "$NOT, A$AP Rocky",
+            172.0,
+            "$NOT & A$AP Rocky - Doja (AUDIO)",
+            "DatPiff",
+            172.0,
+        );
+        let s_video = score_alt_audio_candidate(
+            "Doja",
+            "$NOT, A$AP Rocky",
+            172.0,
+            "$NOT & A$AP Rocky - Doja [Official Video]",
+            "SNOT",
+            220.0,
+        );
+        let s_wrong = score_alt_audio_candidate(
+            "Doja",
+            "$NOT, A$AP Rocky",
+            172.0,
+            "Doja Cat - URRRGE!!!!!!!!!! (Audio) ft. A$AP Rocky",
+            "Doja Cat",
+            157.0,
+        );
+        let s_slowed = score_alt_audio_candidate(
+            "Doja",
+            "$NOT, A$AP Rocky",
+            172.0,
+            "$NOT & A$AP Rocky - Doja (Slowed + Reverb)",
+            "Random",
+            210.0,
+        );
+        assert!(s_audio > s_video);
+        assert!(s_audio >= 80);
+        assert!(s_wrong < 25);
+        assert!(s_slowed < 25);
+    }
+
+    #[test]
     fn stream_lru_preserves_initial_chunk_and_evicts_oldest_only() {
         let mk = |tag: u8| ResolvedAudio {
             url: format!("https://example.invalid/{tag}"),
@@ -3665,10 +4520,10 @@ mod tests {
             Some("Gamma bio text".to_string())
         );
 
-        // Atomic write & reload from disk
+        // Atomic gzip write & reload from disk
         write_artist_bio_cache_atomic(&path, &bytes).expect("atomic disk write");
-        assert!(cache_path.exists());
-        let raw = std::fs::read_to_string(&cache_path).expect("read persisted cache");
+        assert!(cache_path.with_extension("json.gz").exists());
+        let raw = read_artist_bio_cache_str(&cache_path).expect("read persisted gzip cache");
 
         // Hit just before 7-day boundary (6d 23h 59m 59s after Beta's fetched_at_secs)
         let just_before = t0 + 10 + ARTIST_BIO_CACHE_TTL_SECS - 1;
@@ -3700,6 +4555,134 @@ mod tests {
         assert!(corrupt.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_top_result_card_handles_artist_song_album_and_playlist() {
+        let artist_json = json!({
+            "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [{
+                    "musicCardShelfRenderer": {
+                        "title": { "runs": [{ "text": "Kendrick Lamar", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC3lBXFDKsaE4ok7_kG9K4_g" } } }] },
+                        "subtitle": { "runs": [{ "text": "Artist • 65M monthly listeners" }] }
+                    }
+                }]}
+            }}}]}}
+        });
+        assert!(matches!(
+            parse_top_result_card(&artist_json),
+            Some(TopResultCard::Artist(ref a)) if a.name == "Kendrick Lamar" && a.id.starts_with("UC")
+        ));
+
+        let song_json = json!({
+            "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [{
+                    "musicCardShelfRenderer": {
+                        "title": { "runs": [{ "text": "Doja", "navigationEndpoint": { "watchEndpoint": { "videoId": "NAIApQK9FrI" } } }] },
+                        "subtitle": { "runs": [{ "text": "Song • $NOT & A$AP Rocky • 2:52" }] }
+                    }
+                }]}
+            }}}]}}
+        });
+        assert!(matches!(
+            parse_top_result_card(&song_json),
+            Some(TopResultCard::Song(ref t)) if t.title == "Doja" && t.youtube_id.as_deref() == Some("NAIApQK9FrI") && (t.duration - 172.0).abs() < 0.1
+        ));
+
+        let album_json = json!({
+            "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [{
+                    "musicCardShelfRenderer": {
+                        "title": { "runs": [{ "text": "DAMN.", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_abc123" } } }] },
+                        "subtitle": { "runs": [{ "text": "Album • Kendrick Lamar • 2017" }] }
+                    }
+                }]}
+            }}}]}}
+        });
+        assert!(matches!(
+            parse_top_result_card(&album_json),
+            Some(TopResultCard::Album(ref al)) if al.title == "DAMN." && al.id == "MPREb_abc123"
+        ));
+    }
+
+    #[test]
+    fn parse_spelling_suggestion_extracts_did_you_mean_and_showing_for() {
+        let data = json!({
+            "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [{
+                    "itemSectionRenderer": { "contents": [
+                        { "didYouMeanRenderer": { "correctedQuery": { "runs": [{ "text": "kendrick lamar" }] } } },
+                        { "showingResultsForRenderer": { "correctedQuery": { "runs": [{ "text": "Kendrick Lamar" }] } } }
+                    ]}
+                }]}
+            }}}]}}
+        });
+        let (dym, srf) = parse_spelling_suggestion(&data);
+        assert_eq!(dym.as_deref(), Some("kendrick lamar"));
+        assert_eq!(srf.as_deref(), Some("Kendrick Lamar"));
+    }
+
+    #[test]
+    fn dedupe_and_rank_search_tracks_prefers_official_and_drops_duplicates() {
+        let mk = |id: &str, title: &str, artist: &str, dur: f64| Track {
+            id: format!("yt-{id}"),
+            title: title.into(),
+            artist: artist.into(),
+            album: "Unknown Album".into(),
+            duration: dur,
+            url: String::new(),
+            cover_url: None,
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(id.into()),
+            genre: None,
+            added_at: 0,
+        };
+        let input = vec![
+            mk("k1", "HUMBLE. (Karaoke Version)", "Karaoke Channel", 177.0),
+            mk("s1", "HUMBLE. (Slowed + Reverb)", "Slowed Edits", 210.0),
+            mk("o2", "HUMBLE.", "Kendrick Lamar", 177.5),
+            mk("o1", "HUMBLE.", "Kendrick Lamar", 177.0),
+        ];
+        let ranked = dedupe_and_rank_search_tracks("Kendrick Lamar - HUMBLE.", input);
+        assert_eq!(ranked[0].title, "HUMBLE.");
+        // o1 and o2 collapse as same normalized title + lead artist + duration bucket
+        assert_eq!(ranked.iter().filter(|t| t.title == "HUMBLE.").count(), 1);
+        assert!(ranked.iter().position(|t| t.id == "yt-k1").unwrap() > 0);
+    }
+
+    #[test]
+    fn insert_ttl_lru_prunes_expired_and_evicts_oldest() {
+        let mut cache: HashMap<String, (i32, u64)> = HashMap::new();
+        insert_ttl_lru(&mut cache, "old".into(), 1, 100, 1000, 2);
+        insert_ttl_lru(&mut cache, "mid".into(), 2, 500, 1000, 2);
+        insert_ttl_lru(&mut cache, "new".into(), 3, 900, 1000, 2);
+        assert!(!cache.contains_key("old"));
+        assert_eq!(cache.len(), 2);
+        // After TTL passes for "mid", inserting "fresh" prunes "mid" automatically.
+        insert_ttl_lru(&mut cache, "fresh".into(), 4, 1600, 1000, 2);
+        assert!(!cache.contains_key("mid"));
+        assert!(cache.contains_key("new"));
+        assert!(cache.contains_key("fresh"));
+    }
+
+    #[test]
+    fn artist_bio_cache_writes_gzip_and_migrates_legacy_json() {
+        let dir = std::env::temp_dir().join(format!("frf_bio_gz_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("artist_bios.json");
+        let gz = dir.join("artist_bios.json.gz");
+        let payload = "{\"a\":\"value\"}".repeat(80);
+        std::fs::write(&legacy, payload.as_bytes()).unwrap();
+        assert_eq!(read_artist_bio_cache_str(&legacy).as_deref(), Some(payload.as_str()));
+
+        write_artist_bio_cache_atomic(&legacy, payload.as_bytes()).unwrap();
+        assert!(gz.exists());
+        assert!(!legacy.exists(), "legacy uncompressed file should be removed after migration");
+        assert!(std::fs::metadata(&gz).unwrap().len() < payload.len() as u64 / 3);
+        assert_eq!(read_artist_bio_cache_str(&legacy).as_deref(), Some(payload.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -625,6 +625,9 @@ pub struct NativePlayer {
     preloaded_stream_source: Mutex<Option<(String, String)>>,
     preloaded_stream_expires_ms: Mutex<Option<(String, u64)>>,
     smart_shuffle_gen: AtomicU64,
+    network_offline: AtomicBool,
+    net_fail_streak: AtomicU64,
+    net_probe_notify: Arc<tokio::sync::Notify>,
 }
 
 impl NativePlayer {
@@ -680,6 +683,15 @@ impl NativePlayer {
                 d.last_session.clone(),
             )
         };
+
+        // Clear any stale sleep timer persisted from a previous app session
+        // (deadlines are in-memory only, so reopening should never show an old timer active).
+        {
+            let mut d = store.data.write().unwrap();
+            if d.settings.sleep_timer_minutes != 0 {
+                d.settings.sleep_timer_minutes = 0;
+            }
+        }
 
         let audio = AudioEngine::start(http_client.clone(), runtime.clone(), init_eq, ev_tx)?;
         let mut vol = init_session.volume.clamp(0.0, 1.0);
@@ -767,6 +779,9 @@ impl NativePlayer {
             preloaded_stream_source: Mutex::new(None),
             preloaded_stream_expires_ms: Mutex::new(None),
             smart_shuffle_gen: AtomicU64::new(1),
+            network_offline: AtomicBool::new(false),
+            net_fail_streak: AtomicU64::new(0),
+            net_probe_notify: Arc::new(tokio::sync::Notify::new()),
         });
 
         let ev_ctrl = ctrl.clone();
@@ -908,13 +923,17 @@ impl NativePlayer {
                     }
                     AudioEvent::Error { track_id, message } => {
                         eprintln!("[native-player] audio error for {track_id}: {message}");
+                        let active_src = ev_ctrl.current_stream_source();
+                        let is_file_err = is_local_file_audio_error(&message, active_src.as_deref());
                         let mut yt_to_invalidate = None;
                         let mut was_playing = false;
                         let matches = {
                             let mut st = ev_ctrl.state.lock().unwrap();
                             if st.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
                                 was_playing = st.is_playing;
-                                yt_to_invalidate = st.current_track.as_ref().and_then(|t| t.youtube_id.clone());
+                                if !is_file_err {
+                                    yt_to_invalidate = st.current_track.as_ref().and_then(|t| t.youtube_id.clone());
+                                }
                                 st.is_playing = false;
                                 st.is_resolving = false;
                                 true
@@ -925,8 +944,11 @@ impl NativePlayer {
                         if let Some(yt) = yt_to_invalidate {
                             ev_ctrl.youtube.note_playback_error(&yt, &message);
                         }
+                        if !is_file_err && is_network_disconnect_err(&message) {
+                            ev_ctrl.notify_network_error();
+                        }
                         if matches {
-                            ev_ctrl.on_track_error(was_playing);
+                            ev_ctrl.on_track_error(was_playing, is_file_err);
                         }
                     }
                 }
@@ -1138,6 +1160,48 @@ impl NativePlayer {
             }
         });
 
+        // Background connectivity monitor: detects dropped Wi-Fi / no-internet automatically
+        // (15s when online, 6s when offline, or immediately when a network error wakes it).
+        let net_ctrl = ctrl.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            loop {
+                if !net_ctrl.manual_offline_only() {
+                    let probe = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        net_ctrl
+                            .http
+                            .get("https://www.youtube.com/generate_204")
+                            .send(),
+                    )
+                    .await;
+                    let reachable = matches!(
+                        probe,
+                        Ok(Ok(resp)) if resp.status().is_success() || resp.status().as_u16() == 204
+                    );
+                    if reachable {
+                        net_ctrl.notify_network_ok();
+                    } else {
+                        let streak = net_ctrl.net_fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                        if should_mark_network_offline(streak)
+                            && !net_ctrl.network_offline.swap(true, Ordering::Relaxed)
+                        {
+                            net_ctrl.clone().set_transient_status(
+                                "No internet — playing buffered & downloaded songs".into(),
+                            );
+                        }
+                    }
+                }
+                let wait_secs = if net_ctrl.is_auto_offline() { 6 } else { 15 };
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                    _ = net_ctrl.net_probe_notify.notified() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+
         ctrl.sync_win_integration();
 
         // Pre-warm restored session track so pressing Play right after startup is instant
@@ -1309,6 +1373,16 @@ impl NativePlayer {
                 ctrl.repaint();
             }
         });
+    }
+
+    pub fn clear_download_status(&self) {
+        let cleared = {
+            let mut st = self.state.lock().unwrap();
+            st.download_status.take().is_some()
+        };
+        if cleared {
+            self.repaint();
+        }
     }
 
     fn clear_preloaded_next_deck(&self) {
@@ -1843,6 +1917,16 @@ impl NativePlayer {
         start_sec: f64,
         prefer_cache: bool,
     ) -> bool {
+        self.start_playback_for_inner(track, start_sec, prefer_cache, true)
+    }
+
+    fn start_playback_for_inner(
+        self: &Arc<Self>,
+        track: Track,
+        start_sec: f64,
+        prefer_cache: bool,
+        allow_local: bool,
+    ) -> bool {
         let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.clear_preloaded_next_deck();
         {
@@ -1853,22 +1937,24 @@ impl NativePlayer {
         }
         let ctrl = self.clone();
 
-        if let Some(path) = self.store.local_audio_path(&track) {
-            let lbl = self.local_source_label(&track);
-            *self.current_stream_source.lock().unwrap() = Some(lbl.to_string());
-            self.current_stream_expires_ms.store(0, Ordering::Relaxed);
-            {
-                let mut st = self.state.lock().unwrap();
-                st.is_resolving = false;
-                st.is_playing = true;
+        if allow_local {
+            if let Some(path) = self.store.local_audio_path(&track) {
+                let lbl = self.local_source_label(&track);
+                *self.current_stream_source.lock().unwrap() = Some(lbl.to_string());
+                self.current_stream_expires_ms.store(0, Ordering::Relaxed);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.is_resolving = false;
+                    st.is_playing = true;
+                }
+                self.audio.set_norm_gain_db(None);
+                self.audio
+                    .load(track.id.clone(), AudioSource::File { path }, start_sec, true);
+                self.sync_win_integration();
+                self.repaint();
+                self.prefetch_next();
+                return true;
             }
-            self.audio.set_norm_gain_db(None);
-            self.audio
-                .load(track.id.clone(), AudioSource::File { path }, start_sec, true);
-            self.sync_win_integration();
-            self.repaint();
-            self.prefetch_next();
-            return true;
         }
 
         if self.offline_only() {
@@ -1880,10 +1966,12 @@ impl NativePlayer {
                 st.is_playing = false;
             }
             self.sync_win_integration();
-            self.set_transient_status(format!(
-                "Offline Mode: '{}' is not downloaded locally",
-                track.title
-            ));
+            let offline_msg = if self.is_auto_offline() && !self.manual_offline_only() {
+                format!("No internet — '{}' is not downloaded locally", track.title)
+            } else {
+                format!("Offline Mode: '{}' is not downloaded locally", track.title)
+            };
+            self.set_transient_status(offline_msg);
             return false;
         }
 
@@ -1921,7 +2009,10 @@ impl NativePlayer {
             st.is_playing = false;
             drop(st);
             self.sync_win_integration();
-            self.repaint();
+            self.set_transient_status(format!(
+                "Could not find audio file for '{}'",
+                track.title
+            ));
             return false;
         };
 
@@ -1979,12 +2070,31 @@ impl NativePlayer {
         self.sync_win_integration();
 
         self.runtime.spawn(async move {
-            let res = ctrl.youtube.resolve_stream(&yt_id, prefer_cache).await;
+            let mut res = ctrl.youtube.resolve_stream(&yt_id, prefer_cache).await;
+            if res.is_err() && prefer_cache && ctrl.generation.load(Ordering::Relaxed) == gen {
+                // Retry once bypassing any stale cached/prefetched entry before giving up.
+                res = ctrl.youtube.resolve_stream(&yt_id, false).await;
+            }
+            if res.is_err()
+                && !track.title.trim().is_empty()
+                && ctrl.generation.load(Ordering::Relaxed) == gen
+            {
+                // Primary video ID may be age-restricted (e.g. "Sign in to confirm your age");
+                // fall back to a matching playable audio upload automatically.
+                if let Some(alt) = ctrl
+                    .youtube
+                    .resolve_alternate_stream(&yt_id, &track.title, &track.artist, track.duration)
+                    .await
+                {
+                    res = Ok(alt);
+                }
+            }
             if ctrl.generation.load(Ordering::Relaxed) != gen {
                 return;
             }
             match res {
                 Ok(resolved) => {
+                    ctrl.notify_network_ok();
                     *ctrl.current_stream_source.lock().unwrap() = Some(resolved.source.clone());
                     ctrl.current_stream_expires_ms
                         .store(extract_url_expire_ms(&resolved.url), Ordering::Relaxed);
@@ -2017,33 +2127,24 @@ impl NativePlayer {
                 }
                 Err(e) => {
                     eprintln!("[native-player] stream resolve failed for {yt_id}: {e}");
-                    {
+                    if is_network_disconnect_err(&e) {
+                        ctrl.notify_network_error();
+                    }
+                    let show_err = {
                         let mut st = ctrl.state.lock().unwrap();
                         if ctrl.generation.load(Ordering::Relaxed) == gen {
                             st.is_resolving = false;
                             st.is_playing = false;
-                            st.download_status = Some(format!("Playback unavailable: {e}"));
-                        }
-                    }
-                    ctrl.sync_win_integration();
-                    ctrl.repaint();
-                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                    let clear = {
-                        let mut st = ctrl.state.lock().unwrap();
-                        if st
-                            .download_status
-                            .as_deref()
-                            .map_or(false, |s| s.starts_with("Playback unavailable"))
-                        {
-                            st.download_status = None;
                             true
                         } else {
                             false
                         }
                     };
-                    if clear {
-                        ctrl.repaint();
+                    if show_err {
+                        ctrl.set_transient_status(format!("Playback unavailable: {e}"));
                     }
+                    ctrl.sync_win_integration();
+                    ctrl.repaint();
                 }
             }
         });
@@ -2349,7 +2450,7 @@ impl NativePlayer {
         }
     }
 
-    fn on_track_error(self: &Arc<Self>, was_playing: bool) {
+    fn on_track_error(self: &Arc<Self>, was_playing: bool, skip_local: bool) {
         if !was_playing {
             // If the user paused right as an old stream chunk failed (e.g. after a long pause/expiry),
             // never unpause or skip ahead — keep the paused position and let play() re-resolve cleanly.
@@ -2376,12 +2477,25 @@ impl NativePlayer {
             }
         };
         if let Some(t) = retry {
+            let allow_local = !(skip_local && t.youtube_id.is_some() && !self.offline_only());
+            if !allow_local {
+                self.set_transient_status(format!(
+                    "Offline file unavailable — streaming '{}' online",
+                    t.title
+                ));
+            }
             self.repaint();
-            self.start_playback_for(t, if resume_pos > 1.0 { resume_pos } else { 0.0 }, false);
+            self.start_playback_for_inner(
+                t,
+                if resume_pos > 1.0 { resume_pos } else { 0.0 },
+                false,
+                allow_local,
+            );
             return;
         }
-        self.state.lock().unwrap().download_status =
-            Some("Track stream failed — advancing or check Settings > Health".into());
+        self.set_transient_status(
+            "Track stream failed — advancing or check Settings > Health".into(),
+        );
         if self.store.data.read().unwrap().settings.auto_play_next {
             let has_more = {
                 let st = self.state.lock().unwrap();
@@ -3380,13 +3494,7 @@ impl NativePlayer {
         if self.sleep_end_of_song.load(Ordering::Relaxed) {
             return Some("End of song".into());
         }
-        let dl = self.sleep_deadline_ms.load(Ordering::Relaxed);
-        if dl == 0 {
-            return None;
-        }
-        let rem_ms = dl.saturating_sub(now_ms());
-        let mins = rem_ms.div_ceil(60_000);
-        Some(format!("{mins}m left"))
+        format_sleep_countdown(self.sleep_deadline_ms.load(Ordering::Relaxed), now_ms())
     }
 
     fn record_listening_seconds(&self, secs: u64, artist: &str) {
@@ -5162,7 +5270,7 @@ impl NativePlayer {
     // Offline-Only Mode
     // -----------------------------------------------------------------------
 
-    pub fn offline_only(&self) -> bool {
+    pub fn manual_offline_only(&self) -> bool {
         self.store
             .data
             .read()
@@ -5174,6 +5282,33 @@ impl NativePlayer {
             .unwrap_or(false)
     }
 
+    pub fn is_auto_offline(&self) -> bool {
+        self.network_offline.load(Ordering::Relaxed)
+    }
+
+    pub fn offline_only(&self) -> bool {
+        self.manual_offline_only() || self.is_auto_offline()
+    }
+
+    pub fn recheck_network_now(&self) {
+        self.net_probe_notify.notify_one();
+    }
+
+    fn notify_network_ok(self: &Arc<Self>) {
+        self.net_fail_streak.store(0, Ordering::Relaxed);
+        if self.network_offline.swap(false, Ordering::Relaxed) {
+            self.clone()
+                .set_transient_status("Back online — streaming restored".into());
+        }
+    }
+
+    fn notify_network_error(&self) {
+        if !self.manual_offline_only() {
+            self.net_fail_streak.fetch_add(1, Ordering::Relaxed);
+            self.net_probe_notify.notify_one();
+        }
+    }
+
     pub fn set_offline_only(&self, enabled: bool) {
         {
             let mut d = self.store.data.write().unwrap();
@@ -5182,6 +5317,9 @@ impl NativePlayer {
                 .insert("offlineOnly".into(), serde_json::Value::Bool(enabled));
         }
         self.store.save_now();
+        if !enabled {
+            self.recheck_network_now();
+        }
         self.repaint();
     }
 
@@ -5767,6 +5905,40 @@ mod tests {
             tail_ids,
             vec!["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]
         );
+    }
+
+    #[test]
+    fn detects_local_file_audio_errors_without_blaming_youtube() {
+        assert!(is_local_file_audio_error(
+            "File open failed: The system cannot find the file specified. (os error 2)",
+            Some("VISIONOS")
+        ));
+        assert!(is_local_file_audio_error("Audio probe failed: invalid header", Some("Offline Download")));
+        assert!(is_local_file_audio_error("Audio probe failed: invalid header", Some("Local File")));
+        assert!(!is_local_file_audio_error("Audio probe failed: HTTP 403", Some("VISIONOS")));
+    }
+
+    #[test]
+    fn format_sleep_countdown_handles_expiry_seconds_and_minutes() {
+        assert_eq!(format_sleep_countdown(0, 1000), None);
+        assert_eq!(format_sleep_countdown(1000, 1000), None);
+        assert_eq!(format_sleep_countdown(1000, 5000), None);
+        assert_eq!(format_sleep_countdown(45_100, 1000).as_deref(), Some("45s left"));
+        assert_eq!(format_sleep_countdown(126_000, 1000).as_deref(), Some("2m 05s left"));
+    }
+
+    #[test]
+    fn network_disconnect_detection_avoids_auth_and_file_errors() {
+        assert!(is_network_disconnect_err("error sending request for url"));
+        assert!(is_network_disconnect_err("dns error: failed to lookup address information"));
+        assert!(is_network_disconnect_err("chunk 0 timeout"));
+        assert!(is_network_disconnect_err("connection reset by peer"));
+        assert!(!is_network_disconnect_err("Audio probe failed: HTTP 403"));
+        assert!(!is_network_disconnect_err("LOGIN_REQUIRED: Sign in to confirm your age"));
+        assert!(!is_network_disconnect_err("File open failed: not found"));
+        assert!(!is_network_disconnect_err("playback aborted"));
+        assert!(!should_mark_network_offline(1));
+        assert!(should_mark_network_offline(2));
     }
 
     #[test]
@@ -6483,6 +6655,41 @@ pub fn step_ab_loop(
     }
 }
 
+fn is_local_file_audio_error(message: &str, active_source: Option<&str>) -> bool {
+    message.starts_with("File open failed:")
+        || matches!(active_source, Some("Offline Download" | "Local File"))
+}
+
+fn should_mark_network_offline(streak: u64) -> bool {
+    streak >= 2
+}
+
+fn is_network_disconnect_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("http 401")
+        || low.contains("http 403")
+        || low.contains("http 429")
+        || low.contains("login_required")
+        || low.contains("unplayable")
+        || low.contains("file open failed")
+        || low.contains("playback aborted")
+        || low.contains("aborted")
+    {
+        return false;
+    }
+    low.contains("error sending request")
+        || low.contains("failed to lookup")
+        || low.contains("no such host")
+        || low.contains("dns error")
+        || low.contains("tcp connect")
+        || low.contains("connection refused")
+        || low.contains("connection reset")
+        || low.contains("network is unreachable")
+        || low.contains("host unreachable")
+        || low.contains("timed out")
+        || low.contains("timeout")
+}
+
 fn next_shuffle_seed(len: usize) -> u64 {
     static SHUFFLE_NONCE: AtomicU64 = AtomicU64::new(1);
     let nonce = SHUFFLE_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -6655,6 +6862,23 @@ fn upsert_imported_playlist_in_data(
             cover_url: cover,
         });
         false
+    }
+}
+
+pub fn format_sleep_countdown(deadline_ms: u64, now_ms_val: u64) -> Option<String> {
+    if deadline_ms == 0 || now_ms_val >= deadline_ms {
+        return None;
+    }
+    let rem_secs = deadline_ms.saturating_sub(now_ms_val).div_ceil(1000);
+    if rem_secs == 0 {
+        return None;
+    }
+    let mins = rem_secs / 60;
+    let secs = rem_secs % 60;
+    if mins > 0 {
+        Some(format!("{mins}m {secs:02}s left"))
+    } else {
+        Some(format!("{secs}s left"))
     }
 }
 

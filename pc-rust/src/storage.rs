@@ -77,7 +77,7 @@ pub fn app_data_dir() -> PathBuf {
 // good copy is loaded instead.
 const PREV_NAME: &str = "library_state.prev.json";
 const BACKUP_DIR: &str = "backups";
-const DAILY_BACKUPS_KEPT: usize = 7;
+const DAILY_BACKUPS_KEPT: usize = 5;
 
 fn parse_library(raw: &[u8]) -> Option<PersistedData> {
     let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
@@ -246,7 +246,7 @@ impl Store {
         }
         let (is_empty, snapshot) = {
             let guard = self.data.read().unwrap();
-            (is_empty_library(&guard), serde_json::to_vec_pretty(&*guard))
+            (is_empty_library(&guard), serde_json::to_vec(&*guard))
         };
         if let Ok(bytes) = snapshot {
             // Never accidentally overwrite an existing non-empty library with an empty state
@@ -329,16 +329,19 @@ impl Store {
     }
 
     pub fn local_audio_path(&self, track: &Track) -> Option<String> {
+        let is_valid_file = |p: &str| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+        };
         let d = self.data.read().unwrap();
         if let Some(rec) = d.offline_files.get(&track.id) {
-            if Path::new(&rec.path).exists() {
+            if is_valid_file(&rec.path) {
                 return Some(rec.path.clone());
             }
         }
         if let Some(yt) = track.youtube_id.as_ref() {
             let yt_key = format!("yt-{yt}");
             if let Some(rec) = d.offline_files.get(&yt_key) {
-                if Path::new(&rec.path).exists() {
+                if is_valid_file(&rec.path) {
                     return Some(rec.path.clone());
                 }
             }
@@ -348,7 +351,7 @@ impl Store {
             && !track.url.starts_with("http://")
             && !track.url.starts_with("https://")
             && !track.url.starts_with("blob:")
-            && Path::new(&track.url).exists()
+            && is_valid_file(&track.url)
         {
             return Some(track.url.clone());
         }
@@ -454,6 +457,63 @@ mod tests {
         store.save_now();
         let (cleared, _) = load_library(&dir, &path);
         assert!(cleared.playlists.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_audio_path_ignores_empty_files_and_directories() {
+        let (dir, path) = folder("local-valid");
+        let empty = dir.join("empty.m4a");
+        let good = dir.join("good.m4a");
+        let sub = dir.join("subdir");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&good, b"audio-bytes").unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let store = Store {
+            path,
+            downloads_dir: dir.join("downloads"),
+            data_dir: dir.clone(),
+            data: RwLock::new(PersistedData::default()),
+            save_lock: Mutex::new(()),
+            save_pending: AtomicBool::new(false),
+            writable: true,
+            allow_empty_overwrite: AtomicBool::new(false),
+        };
+        let mk = |id: &str, url: &str, is_local: bool| Track {
+            id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: 0.0,
+            url: url.into(),
+            cover_url: None,
+            is_local: Some(is_local),
+            is_you_tube: Some(!is_local),
+            youtube_id: None,
+            genre: None,
+            added_at: 0,
+        };
+        assert!(store.local_audio_path(&mk("l1", &empty.to_string_lossy(), true)).is_none());
+        assert!(store.local_audio_path(&mk("l2", &sub.to_string_lossy(), true)).is_none());
+        assert_eq!(
+            store.local_audio_path(&mk("l3", &good.to_string_lossy(), true)),
+            Some(good.to_string_lossy().into_owned())
+        );
+        {
+            let mut d = store.data.write().unwrap();
+            d.offline_files.insert(
+                "yt-empty".into(),
+                crate::models::OfflineFileRecord {
+                    track_id: "yt-empty".into(),
+                    path: empty.to_string_lossy().into_owned(),
+                    size: 0,
+                    downloaded_at: 0,
+                    mime_type: None,
+                },
+            );
+        }
+        assert!(store.local_audio_path(&mk("yt-empty", "", false)).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

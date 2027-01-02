@@ -19,7 +19,14 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 const CHUNK_SIZE: u64 = 64 * 1024;
-const MAX_CACHED_CHUNKS: usize = 24; // ~1.5 MiB rolling byte cache (~96s of 128 kbps AAC per deck)
+#[cfg(not(target_os = "android"))]
+const MAX_CACHED_CHUNKS: usize = 64; // ~4.0 MiB rolling byte cache (~4 min of 128 kbps AAC per deck)
+#[cfg(target_os = "android")]
+const MAX_CACHED_CHUNKS: usize = 36; // ~2.25 MiB rolling byte cache on mobile
+#[cfg(not(target_os = "android"))]
+const READ_AHEAD_CHUNKS: u64 = 18; // ~1.125 MiB ahead (~72s of 128 kbps AAC if connection drops)
+#[cfg(target_os = "android")]
+const READ_AHEAD_CHUNKS: u64 = 10; // ~640 KiB ahead (~40s of 128 kbps AAC on mobile)
 #[cfg(not(target_os = "android"))]
 const RING_BUFFER_SECS: usize = 5;
 #[cfg(target_os = "android")]
@@ -541,30 +548,33 @@ impl HttpRangeSource {
             let _ = src.read_chunk_bytes(0)?;
         }
         // Prefetch the next 2 chunks immediately while Symphonia parses headers, avoiding a
-        // sudden 4-request cold-open burst against googlevideo edge servers. read() expands to 4.
+        // sudden cold-open burst against googlevideo edge servers. read() expands smoothly ahead.
         let next_start = seeded_chunks.max(1);
         for offset in 0..2 {
-            src.prefetch_ahead(next_start + offset);
+            src.prefetch_ahead(next_start + offset, usize::MAX);
         }
         Ok(src)
     }
 
-    fn prefetch_ahead(&self, next_idx: u64) {
+    /// Queues a background prefetch for `next_idx` if it isn't cached, inflight, or failed.
+    /// Returns `true` when a new background request was spawned.
+    fn prefetch_ahead(&self, next_idx: u64, max_inflight: usize) -> bool {
         if self.abort.is_aborted() {
-            return;
+            return false;
         }
         {
             let mut g = self.shared.0.lock().unwrap();
             if let Some(t) = g.total_len {
                 if next_idx * CHUNK_SIZE >= t {
-                    return;
+                    return false;
                 }
             }
-            if g.chunks.contains_key(&next_idx)
+            if g.inflight.len() >= max_inflight
+                || g.chunks.contains_key(&next_idx)
                 || g.failed_chunks.contains_key(&next_idx)
                 || !g.inflight.insert(next_idx)
             {
-                return;
+                return false;
             }
         }
         let client = self.client.clone();
@@ -587,6 +597,7 @@ impl HttpRangeSource {
                 }
             }
         });
+        true
     }
 
     fn read_chunk_bytes(&self, chunk_idx: u64) -> Result<Vec<u8>, String> {
@@ -644,10 +655,19 @@ impl Read for HttpRangeSource {
         let chunk = self
             .read_chunk_bytes(chunk_idx)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        self.prefetch_ahead(chunk_idx + 1);
-        self.prefetch_ahead(chunk_idx + 2);
-        self.prefetch_ahead(chunk_idx + 3);
-        self.prefetch_ahead(chunk_idx + 4);
+        for offset in 1..=4 {
+            self.prefetch_ahead(chunk_idx + offset, usize::MAX);
+        }
+        // Gently fill a deeper offline cushion (up to READ_AHEAD_CHUNKS) without bursting edge servers.
+        let mut extra_started = 0usize;
+        for offset in 5..=READ_AHEAD_CHUNKS {
+            if self.prefetch_ahead(chunk_idx + offset, 6) {
+                extra_started += 1;
+                if extra_started >= 2 {
+                    break;
+                }
+            }
+        }
         if offset >= chunk.len() {
             return Ok(0);
         }
@@ -2891,8 +2911,16 @@ impl AudioEngine {
     }
 
     pub fn set_speed(&self, speed: f32) {
-        self.speed_bits
-            .store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
+        let cur_rate = self.out_rate.load(Ordering::Relaxed).max(8000);
+        let fallback_us = self.pos_ms.load(Ordering::Relaxed);
+        apply_speed_change(
+            &self.mixer_pair,
+            &self.speed_bits,
+            &self.is_crossfading_flag,
+            cur_rate,
+            fallback_us,
+            speed,
+        );
     }
 
     #[allow(dead_code)]
@@ -4307,4 +4335,95 @@ mod tests {
         deck.samples.clear();
         assert!(deck.needs_reload());
     }
+
+    #[test]
+    fn speed_change_flushes_stale_buffer_and_queues_seek() {
+        let mut primary = DeckRing::empty();
+        primary.track_id = "yt-test".into();
+        primary.duration_sec = 180.0;
+        primary.pos_us = 42_500_000;
+        primary.ready = true;
+        primary.samples.extend(vec![0.1f32; 4096]);
+        let pending_seek = primary.pending_seek.clone();
+        let mixer_pair = (
+            Mutex::new(MixerState {
+                primary,
+                fading_out: None,
+                preloaded: None,
+                pending_transitions: VecDeque::new(),
+            }),
+            Arc::new(Condvar::new()),
+        );
+        let speed_bits = AtomicU32::new(1.0f32.to_bits());
+        let is_cf = AtomicBool::new(true);
+
+        // No-op when unchanged
+        apply_speed_change(&mixer_pair, &speed_bits, &is_cf, 48_000, 42_500_000, 1.0);
+        assert!(pending_seek.lock().unwrap().is_none());
+        assert_eq!(mixer_pair.0.lock().unwrap().primary.samples.len(), 4096);
+        assert!(is_cf.load(Ordering::Relaxed));
+
+        // Meaningful change flushes stale samples and queues an immediate seek to current position
+        apply_speed_change(&mixer_pair, &speed_bits, &is_cf, 48_000, 42_500_000, 1.5);
+        let seek_at = pending_seek.lock().unwrap().take().expect("queued seek");
+        assert!((seek_at - 42.5).abs() < 0.05);
+        assert!(mixer_pair.0.lock().unwrap().primary.samples.is_empty());
+        assert!(!mixer_pair.0.lock().unwrap().primary.ready);
+        assert!(!is_cf.load(Ordering::Relaxed));
+        assert!((f32::from_bits(speed_bits.load(Ordering::Relaxed)) - 1.5).abs() < 0.001);
+    }
+}
+
+/// Stores the new speed and, if it changed meaningfully while audio is buffered,
+/// flushes stale old-speed PCM from the 5s ring buffer and queues an immediate seek
+/// from cached chunks so the change is heard in ~80-120ms instead of after 5 seconds.
+fn apply_speed_change(
+    mixer_pair: &(Mutex<MixerState>, Arc<Condvar>),
+    speed_bits: &AtomicU32,
+    is_crossfading_flag: &AtomicBool,
+    out_rate: u32,
+    fallback_us: u64,
+    speed: f32,
+) {
+    let clamped = speed.clamp(0.5, 2.0);
+    let old = f32::from_bits(speed_bits.swap(clamped.to_bits(), Ordering::Relaxed));
+    if (clamped - old).abs() < 0.01 {
+        return;
+    }
+    let fade_in_frames = (out_rate.max(8000) / 160).max(32);
+    let retired_fo = {
+        let (lock, cv) = mixer_pair;
+        let mut m = lock.lock().unwrap();
+        let should_flush = !m.primary.track_id.is_empty()
+            && !m.primary.samples.is_empty()
+            && m.primary.duration_sec > 0.0;
+        if !should_flush {
+            return;
+        }
+        let cur_us = if m.primary.pos_us > 0 {
+            m.primary.pos_us
+        } else {
+            fallback_us
+        };
+        let max_seek = (m.primary.duration_sec - 0.1).max(0.0);
+        let target_sec = (cur_us as f64 / 1_000_000.0).clamp(0.0, max_seek);
+        let old_fo = m.fading_out.take();
+        if let Some(ref fo) = old_fo {
+            fo.deck.abort.trigger();
+        }
+        *m.primary.pending_seek.lock().unwrap() = Some(target_sec);
+        m.primary.samples.clear();
+        m.primary.eof = false;
+        m.primary.ended_notified = false;
+        m.primary.ready = false;
+        m.primary.underrun_rebuffering = false;
+        m.primary.fade_in_rem = fade_in_frames;
+        m.primary.fade_in_total = fade_in_frames;
+        m.primary.last_raw_l = 0.0;
+        m.primary.last_raw_r = 0.0;
+        cv.notify_all();
+        old_fo
+    };
+    drop(retired_fo);
+    is_crossfading_flag.store(false, Ordering::Relaxed);
 }

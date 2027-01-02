@@ -49,7 +49,16 @@ use yt_native::YouTubeEngine;
 
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../src-tauri/icons/128x128.png");
 
-fn load_icons() -> (Option<IconData>, Option<TrayIcon>) {
+fn load_icons(bg: [u8; 3], fg: [u8; 3]) -> (Option<IconData>, Option<TrayIcon>) {
+    if let Some((raw, w, h)) = win_integration::render_themed_icon_rgba(APP_ICON_PNG, bg, fg) {
+        let egui_icon = Some(IconData {
+            rgba: raw.clone(),
+            width: w,
+            height: h,
+        });
+        let tray_icon = TrayIcon::from_rgba(raw, w, h).ok();
+        return (egui_icon, tray_icon);
+    }
     if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
         let rgba = img.into_rgba8();
         let (w, h) = rgba.dimensions();
@@ -197,7 +206,15 @@ fn main() {
         },
     });
 
-    let (win_icon, tray_icon_img) = load_icons();
+    let init_pal = theme::resolve_palette(&player.store.data.read().unwrap().settings, None);
+    let init_icon_bg = [init_pal.highlight.r(), init_pal.highlight.g(), init_pal.highlight.b()];
+    let init_icon_fg = [
+        init_pal.text_inverse.r(),
+        init_pal.text_inverse.g(),
+        init_pal.text_inverse.b(),
+    ];
+    win_integration::seed_theme_icon_colors(init_icon_bg, init_icon_fg);
+    let (win_icon, tray_icon_img) = load_icons(init_icon_bg, init_icon_fg);
 
     // System Tray setup
     let tray_menu = Menu::new();

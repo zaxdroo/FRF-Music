@@ -81,12 +81,24 @@ impl JsDecipherWorker {
 
         let cache_dir = self.store.data_dir.join("player_js");
         let _ = std::fs::create_dir_all(&cache_dir);
-        let cache_path = cache_dir.join(format!("{player_id}.js"));
+        let gz_path = cache_dir.join(format!("{player_id}.js.gz"));
+        let legacy_path = cache_dir.join(format!("{player_id}.js"));
 
-        let base_js = if cache_path.exists() {
-            tokio::fs::read_to_string(&cache_path)
+        let base_js = if gz_path.exists() {
+            let gz_bytes = tokio::fs::read(&gz_path)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            gunzip_to_string(&gz_bytes).map_err(|e| e.to_string())?
+        } else if legacy_path.exists() {
+            let js = tokio::fs::read_to_string(&legacy_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok(gz) = gzip_bytes(js.as_bytes()) {
+                if tokio::fs::write(&gz_path, gz).await.is_ok() {
+                    let _ = tokio::fs::remove_file(&legacy_path).await;
+                }
+            }
+            js
         } else {
             let url = format!("https://www.youtube.com/s/player/{player_id}/player_ias.vflset/en_US/base.js");
             let js = tokio::time::timeout(
@@ -99,9 +111,12 @@ impl JsDecipherWorker {
             .text()
             .await
             .map_err(|e| e.to_string())?;
-            let _ = tokio::fs::write(&cache_path, &js).await;
+            if let Ok(gz) = gzip_bytes(js.as_bytes()) {
+                let _ = tokio::fs::write(&gz_path, gz).await;
+            }
             js
         };
+        prune_old_player_js(&cache_dir, &format!("{player_id}.js.gz"));
 
         let sts = extract_sts(&base_js).unwrap_or(20400);
         *guard = Some((base_js.clone(), sts, now_ms()));
@@ -263,6 +278,39 @@ fn run_transforms(
     Ok((out_sig, None))
 }
 
+fn gzip_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)?;
+    enc.finish()
+}
+
+fn gunzip_to_string(gz: &[u8]) -> std::io::Result<String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let mut dec = GzDecoder::new(gz);
+    let mut out = String::new();
+    dec.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+fn prune_old_player_js(cache_dir: &std::path::Path, keep_filename: &str) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name != keep_filename && (name.ends_with(".js") || name.ends_with(".js.gz")) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +326,25 @@ var foo=function(a){a=a.split("");XY.cd(a);XY.ab(a,1);return a.join("")};
         let (sig, _) = run_transforms(&mut ctx, true, Some("abcde".into()), None).unwrap();
         // reverse("abcde") -> "edcba", splice(0,1) -> "dcba"
         assert_eq!(sig.as_deref(), Some("dcba"));
+    }
+
+    #[test]
+    fn player_js_gzip_roundtrip_and_prune_removes_stale_versions() {
+        let sample = "var player = function(a){return a;};".repeat(80);
+        let gz = gzip_bytes(sample.as_bytes()).unwrap();
+        assert!(gz.len() < sample.len() / 3);
+        assert_eq!(gunzip_to_string(&gz).unwrap(), sample);
+
+        let dir = std::env::temp_dir().join(format!("frf_pjs_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old1.js"), b"old").unwrap();
+        std::fs::write(dir.join("old2.js.gz"), b"old").unwrap();
+        std::fs::write(dir.join("cur.js.gz"), &gz).unwrap();
+        prune_old_player_js(&dir, "cur.js.gz");
+        assert!(!dir.join("old1.js").exists());
+        assert!(!dir.join("old2.js.gz").exists());
+        assert!(dir.join("cur.js.gz").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
