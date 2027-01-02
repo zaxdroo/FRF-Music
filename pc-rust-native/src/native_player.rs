@@ -617,7 +617,9 @@ pub struct NativePlayer {
     ab_loop: Mutex<Option<(String, f64, Option<f64>)>>,
     preloading_next_id: Mutex<Option<String>>,
     current_stream_source: Mutex<Option<String>>,
+    current_stream_expires_ms: AtomicU64,
     preloaded_stream_source: Mutex<Option<(String, String)>>,
+    preloaded_stream_expires_ms: Mutex<Option<(String, u64)>>,
 }
 
 impl NativePlayer {
@@ -752,7 +754,9 @@ impl NativePlayer {
             ab_loop: Mutex::new(None),
             preloading_next_id: Mutex::new(None),
             current_stream_source: Mutex::new(None),
+            current_stream_expires_ms: AtomicU64::new(0),
             preloaded_stream_source: Mutex::new(None),
+            preloaded_stream_expires_ms: Mutex::new(None),
         });
 
         let ev_ctrl = ctrl.clone();
@@ -835,6 +839,19 @@ impl NativePlayer {
                                         *ev_ctrl.current_stream_source.lock().unwrap() = Some(psrc);
                                     }
                                 }
+                                if let Some((pid, pexp)) =
+                                    ev_ctrl.preloaded_stream_expires_ms.lock().unwrap().take()
+                                {
+                                    if pid == t.id {
+                                        ev_ctrl
+                                            .current_stream_expires_ms
+                                            .store(pexp, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    ev_ctrl
+                                        .current_stream_expires_ms
+                                        .store(0, Ordering::Relaxed);
+                                }
                                 {
                                     let mut ab = ev_ctrl.ab_loop.lock().unwrap();
                                     if ab.as_ref().is_some_and(|(tid, _, _)| tid != &t.id) {
@@ -882,9 +899,11 @@ impl NativePlayer {
                     AudioEvent::Error { track_id, message } => {
                         eprintln!("[native-player] audio error for {track_id}: {message}");
                         let mut yt_to_invalidate = None;
+                        let mut was_playing = false;
                         let matches = {
                             let mut st = ev_ctrl.state.lock().unwrap();
                             if st.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                                was_playing = st.is_playing;
                                 yt_to_invalidate = st.current_track.as_ref().and_then(|t| t.youtube_id.clone());
                                 st.is_playing = false;
                                 st.is_resolving = false;
@@ -897,7 +916,7 @@ impl NativePlayer {
                             ev_ctrl.youtube.note_playback_error(&yt, &message);
                         }
                         if matches {
-                            ev_ctrl.on_track_error();
+                            ev_ctrl.on_track_error(was_playing);
                         }
                     }
                 }
@@ -1494,6 +1513,7 @@ impl NativePlayer {
             let lbl = self.local_source_label(&next);
             *self.preloaded_stream_source.lock().unwrap() =
                 Some((next.id.clone(), lbl.to_string()));
+            *self.preloaded_stream_expires_ms.lock().unwrap() = Some((next.id.clone(), 0));
             self.audio.preload_next_file(next.id.clone(), path);
             return;
         }
@@ -1507,6 +1527,7 @@ impl NativePlayer {
         {
             *self.preloaded_stream_source.lock().unwrap() =
                 Some((next.id.clone(), String::from("Direct Stream")));
+            *self.preloaded_stream_expires_ms.lock().unwrap() = Some((next.id.clone(), 0));
             self.audio.preload_next_url(
                 next.id.clone(),
                 next.url.clone(),
@@ -1532,8 +1553,10 @@ impl NativePlayer {
             .unwrap_or(false);
 
         if let Some(resolved) = self.youtube.get_cached_stream(&yt_id) {
+            let exp_ms = extract_url_expire_ms(&resolved.url);
             *self.preloaded_stream_source.lock().unwrap() =
                 Some((next.id.clone(), resolved.source.clone()));
+            *self.preloaded_stream_expires_ms.lock().unwrap() = Some((next.id.clone(), exp_ms));
             self.audio.preload_next_url(
                 next.id.clone(),
                 resolved.url,
@@ -1567,8 +1590,11 @@ impl NativePlayer {
                         .settings
                         .normalize_volume
                         .unwrap_or(false);
+                    let exp_ms = extract_url_expire_ms(&resolved.url);
                     *ctrl.preloaded_stream_source.lock().unwrap() =
                         Some((next_id.clone(), resolved.source.clone()));
+                    *ctrl.preloaded_stream_expires_ms.lock().unwrap() =
+                        Some((next_id.clone(), exp_ms));
                     ctrl.audio.preload_next_url(
                         next_id,
                         resolved.url,
@@ -1756,6 +1782,7 @@ impl NativePlayer {
         if let Some(path) = self.store.local_audio_path(&track) {
             let lbl = self.local_source_label(&track);
             *self.current_stream_source.lock().unwrap() = Some(lbl.to_string());
+            self.current_stream_expires_ms.store(0, Ordering::Relaxed);
             {
                 let mut st = self.state.lock().unwrap();
                 st.is_resolving = false;
@@ -1790,6 +1817,7 @@ impl NativePlayer {
             && (track.url.starts_with("http://") || track.url.starts_with("https://"))
         {
             *self.current_stream_source.lock().unwrap() = Some(String::from("Direct Stream"));
+            self.current_stream_expires_ms.store(0, Ordering::Relaxed);
             {
                 let mut st = self.state.lock().unwrap();
                 st.is_resolving = false;
@@ -1828,6 +1856,8 @@ impl NativePlayer {
         if prefer_cache {
             if let Some(resolved) = self.youtube.get_cached_stream(&yt_id) {
                 *self.current_stream_source.lock().unwrap() = Some(resolved.source.clone());
+                self.current_stream_expires_ms
+                    .store(extract_url_expire_ms(&resolved.url), Ordering::Relaxed);
                 {
                     let mut st = self.state.lock().unwrap();
                     st.is_resolving = false;
@@ -1866,6 +1896,7 @@ impl NativePlayer {
 
         // Immediately abort any old track's in-flight HTTP chunks to free bandwidth for the new track!
         *self.current_stream_source.lock().unwrap() = None;
+        self.current_stream_expires_ms.store(0, Ordering::Relaxed);
         self.audio.stop();
         if start_sec > 0.0 {
             // Preserve restored/seeked position on the seekbar while the fresh stream resolves.
@@ -1881,6 +1912,8 @@ impl NativePlayer {
             match res {
                 Ok(resolved) => {
                     *ctrl.current_stream_source.lock().unwrap() = Some(resolved.source.clone());
+                    ctrl.current_stream_expires_ms
+                        .store(extract_url_expire_ms(&resolved.url), Ordering::Relaxed);
                     let norm_on = ctrl
                         .store
                         .data
@@ -1997,27 +2030,31 @@ impl NativePlayer {
                     let t = st.queue[st.queue_index.min(st.queue.len() - 1)].clone();
                     st.current_track = Some(t.clone());
                     st.is_playing = true;
-                    Some((t, self.audio.current_time_sec(), true))
+                    Some((t, self.audio.current_time_sec(), true, true))
                 } else {
                     None
                 }
             } else {
                 st.is_playing = true;
                 let has_dur = self.audio.duration_sec() > 0.0 || st.duration_override.is_some();
-                if has_dur {
+                let exp_ms = self.current_stream_expires_ms.load(Ordering::Relaxed);
+                let url_expiring = exp_ms > 0 && now_ms().saturating_add(120_000) >= exp_ms;
+                let needs_reload = !has_dur || self.audio.primary_needs_reload() || url_expiring;
+                if !needs_reload {
                     self.audio.resume();
                     None
                 } else {
                     st.is_resolving = true;
+                    st.retried_track_id = None;
                     let resume_pos = self.audio.current_time_sec();
                     st.current_track
                         .clone()
-                        .map(|t| (t, resume_pos, resume_pos < 1.0))
+                        .map(|t| (t, resume_pos, resume_pos < 1.0, !url_expiring))
                 }
             }
         };
-        if let Some((t, pos, record)) = action {
-            let started = self.start_playback_for(t.clone(), pos, true);
+        if let Some((t, pos, record, prefer_cache)) = action {
+            let started = self.start_playback_for(t.clone(), pos, prefer_cache);
             if started && record {
                 self.record_play_stats(&t);
             }
@@ -2234,7 +2271,19 @@ impl NativePlayer {
         }
     }
 
-    fn on_track_error(self: &Arc<Self>) {
+    fn on_track_error(self: &Arc<Self>, was_playing: bool) {
+        if !was_playing {
+            // If the user paused right as an old stream chunk failed (e.g. after a long pause/expiry),
+            // never unpause or skip ahead — keep the paused position and let play() re-resolve cleanly.
+            let mut st = self.state.lock().unwrap();
+            st.is_playing = false;
+            st.is_resolving = false;
+            st.retried_track_id = None;
+            drop(st);
+            self.sync_win_integration();
+            self.repaint();
+            return;
+        }
         let resume_pos = self.audio.current_time_sec();
         let retry = {
             let mut st = self.state.lock().unwrap();
@@ -2827,6 +2876,29 @@ impl NativePlayer {
     #[allow(dead_code)]
     pub fn reorder_playlist_track(&self, playlist_id: &str, from: usize, to: usize) {
         self.move_playlist_track(playlist_id, from, to);
+    }
+
+    /// Inserts an imported playlist or updates the matching existing imported playlist in place
+    /// (matching either an embedded `source_tag` in description or same case-insensitive name on
+    /// an earlier `"Imported..."` playlist) so re-importing never creates duplicate playlists.
+    /// Returns `true` if an existing playlist was updated.
+    pub fn upsert_imported_playlist(
+        &self,
+        name: &str,
+        desc: &str,
+        source_tag: Option<&str>,
+        tracks: Vec<Track>,
+    ) -> bool {
+        if tracks.is_empty() {
+            return false;
+        }
+        let updated = {
+            let mut d = self.store.data.write().unwrap();
+            upsert_imported_playlist_in_data(&mut d, name, desc, source_tag, tracks)
+        };
+        self.store.save_now();
+        self.repaint();
+        updated
     }
 
     pub fn save_mix_as_playlist(&self, name: &str, desc: &str, tracks: Vec<Track>) {
@@ -5374,6 +5446,89 @@ mod tests {
     }
 
     #[test]
+    fn extract_url_expire_and_upsert_imported_playlist_dedupe() {
+        assert_eq!(
+            extract_url_expire_ms(
+                "https://rr1.googlevideo.com/videoplayback?itag=140&expire=1799999999&c=VISIONOS"
+            ),
+            1_799_999_999_000
+        );
+        assert_eq!(extract_url_expire_ms("https://example.com/song.mp3"), 0);
+        assert_eq!(extract_url_expire_ms("not a url"), 0);
+
+        let mk = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: 180.0,
+            url: String::new(),
+            cover_url: Some("https://example.com/c.jpg".into()),
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(id.into()),
+            genre: None,
+            added_at: 0,
+        };
+
+        let mut data = crate::storage::PersistedData::default();
+        // Manual playlist with the same name must never be overwritten.
+        data.playlists.push(Playlist {
+            id: "manual-1".into(),
+            name: "Road Trip".into(),
+            description: None,
+            track_ids: vec!["keep-me".into()],
+            created_at: 1,
+            cover_url: None,
+        });
+
+        let updated1 = upsert_imported_playlist_in_data(
+            &mut data,
+            "Road Trip",
+            "Imported from Spotify [spotify:playlist:37i9dQZF1DXcBWIGoYBM5M]",
+            Some("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            vec![mk("yt1", "Song 1"), mk("yt1", "Song 1 dup")],
+        );
+        assert!(!updated1);
+        assert_eq!(data.playlists.len(), 2);
+        assert_eq!(data.playlists[0].track_ids, vec!["keep-me"]);
+        assert_eq!(data.playlists[1].track_ids, vec!["yt1"]);
+
+        // Re-importing the same Spotify playlist (even if renamed) updates in place.
+        let updated2 = upsert_imported_playlist_in_data(
+            &mut data,
+            "Road Trip 2027",
+            "Imported from Spotify [spotify:playlist:37i9dQZF1DXcBWIGoYBM5M]",
+            Some("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            vec![mk("yt1", "Song 1"), mk("yt2", "Song 2")],
+        );
+        assert!(updated2);
+        assert_eq!(data.playlists.len(), 2);
+        assert_eq!(data.playlists[1].name, "Road Trip 2027");
+        assert_eq!(data.playlists[1].track_ids, vec!["yt1", "yt2"]);
+
+        // Re-importing an earlier legacy "Imported from Spotify" playlist matches by name.
+        data.playlists.push(Playlist {
+            id: "legacy-1".into(),
+            name: "Chill Mix".into(),
+            description: Some("Imported from Spotify".into()),
+            track_ids: vec!["old".into()],
+            created_at: 2,
+            cover_url: None,
+        });
+        let updated3 = upsert_imported_playlist_in_data(
+            &mut data,
+            "chill mix",
+            "Imported from Spotify [spotify:playlist:abc123]",
+            Some("spotify:playlist:abc123"),
+            vec![mk("yt3", "Song 3")],
+        );
+        assert!(updated3);
+        assert_eq!(data.playlists.len(), 3);
+        assert_eq!(data.playlists[2].track_ids, vec!["yt3"]);
+    }
+
+    #[test]
     fn ab_loop_steps_a_b_swap_and_clear() {
         let s1 = step_ab_loop(None, "t1", 15.0);
         assert_eq!(s1, Some(("t1".into(), 15.0, None)));
@@ -6001,6 +6156,71 @@ pub fn step_ab_loop(
         }
         Some((tid, _, Some(_))) if tid == track_id => None,
         _ => Some((track_id.to_string(), pos_sec, None)),
+    }
+}
+
+pub fn extract_url_expire_ms(url: &str) -> u64 {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return 0;
+    };
+    for (k, v) in parsed.query_pairs() {
+        if k == "expire" {
+            if let Ok(sec) = v.parse::<u64>() {
+                return sec.saturating_mul(1000);
+            }
+        }
+    }
+    0
+}
+
+fn upsert_imported_playlist_in_data(
+    d: &mut crate::storage::PersistedData,
+    name: &str,
+    desc: &str,
+    source_tag: Option<&str>,
+    tracks: Vec<Track>,
+) -> bool {
+    let mut ids = Vec::with_capacity(tracks.len());
+    for t in &tracks {
+        d.track_store.insert(t.id.clone(), t.clone());
+        if !ids.iter().any(|x| x == &t.id) {
+            ids.push(t.id.clone());
+        }
+    }
+    let cover = tracks.first().and_then(|t| t.cover_url.clone());
+    let name_trim = name.trim();
+    let tag_needle = source_tag.map(|s| format!("[{s}]"));
+    let existing_idx = d.playlists.iter().position(|pl| {
+        if let Some(ref needle) = tag_needle {
+            if pl.description.as_deref().is_some_and(|pd| pd.contains(needle)) {
+                return true;
+            }
+        }
+        pl.name.trim().eq_ignore_ascii_case(name_trim)
+            && pl
+                .description
+                .as_deref()
+                .is_some_and(|pd| pd.starts_with("Imported"))
+    });
+    if let Some(idx) = existing_idx {
+        let pl = &mut d.playlists[idx];
+        pl.name = name_trim.to_string();
+        pl.description = Some(desc.to_string());
+        pl.track_ids = ids;
+        if cover.is_some() {
+            pl.cover_url = cover;
+        }
+        true
+    } else {
+        d.playlists.push(Playlist {
+            id: format!("pl-{}", now_ms()),
+            name: name_trim.to_string(),
+            description: Some(desc.to_string()),
+            track_ids: ids,
+            created_at: now_ms(),
+            cover_url: cover,
+        });
+        false
     }
 }
 

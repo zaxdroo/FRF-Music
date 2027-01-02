@@ -1289,6 +1289,12 @@ impl DeckRing {
         }
     }
 
+    fn needs_reload(&self) -> bool {
+        self.track_id.is_empty()
+            || self.ended_notified
+            || (self.eof && self.samples.is_empty())
+    }
+
     fn new(
         deck_id: u64,
         track_id: String,
@@ -2376,6 +2382,8 @@ impl AudioEngine {
                                                     m.primary.samples.clear();
                                                     m.primary.eof = false;
                                                     m.primary.ended_notified = false;
+                                                    m.primary.ready = false;
+                                                    m.primary.underrun_rebuffering = false;
                                                 }
                                                 cv.notify_all();
                                             }
@@ -2809,6 +2817,15 @@ impl AudioEngine {
 
     pub fn resume(&self) {
         self.paused.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns true if the primary deck is missing, already errored/ended, or drained at EOF —
+    /// so `play()` reloads the track cleanly instead of resuming into silence or a dead decoder.
+    #[allow(dead_code)]
+    pub fn primary_needs_reload(&self) -> bool {
+        let (lock, _) = &*self.mixer_pair;
+        let m = lock.lock().unwrap();
+        m.primary.needs_reload()
     }
 
     pub fn stop(&self) {
@@ -4273,5 +4290,21 @@ mod tests {
         assert_eq!(chunk_http_retry_policy(401, 0), (false, true));
         assert_eq!(chunk_http_retry_policy(401, 1), (true, true));
         assert_eq!(chunk_http_retry_policy(503, 0), (false, true));
+    }
+
+    #[test]
+    fn deck_primary_reload_flags_empty_errored_and_drained_eof() {
+        let mut deck = DeckRing::empty();
+        assert!(deck.needs_reload());
+        deck.track_id = "t1".into();
+        deck.ended_notified = false;
+        deck.samples.push_back(0.1);
+        assert!(!deck.needs_reload());
+        deck.ended_notified = true;
+        assert!(deck.needs_reload());
+        deck.ended_notified = false;
+        deck.eof = true;
+        deck.samples.clear();
+        assert!(deck.needs_reload());
     }
 }

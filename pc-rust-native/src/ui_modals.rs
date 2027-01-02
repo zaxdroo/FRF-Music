@@ -16,8 +16,9 @@ use crate::lyrics::{
 use crate::models::Track;
 use crate::native_player::{AlarmConfig, ImportSongDraft, LyricsFsLayout, DAY_NAMES};
 use crate::playlist_share::{
-    encode_share_code, fetch_spotify_import, looks_like_spotify, parse_import_text, share_message,
-    shared_song_to_direct_track, SharedPlaylist,
+    encode_share_code, fetch_spotify_import_with_meta, looks_like_spotify, parse_import_text,
+    pick_best_track_match, share_message, shared_song_to_direct_track, spotify_fallback_query,
+    spotify_search_query, SharedPlaylist, SharedSong,
 };
 use crate::theme::{install_system_fonts_for_lang, with_alpha, ThemePalette, THEMES};
 use crate::ui::FrfNativeApp;
@@ -1749,86 +1750,174 @@ impl FrfNativeApp {
                         }
                     }
 
-                    if !self.extra.import_running.load(Ordering::Relaxed)
-                        && pill_btn(ui, "Import / Analyse", true, pal).clicked()
+                    let is_importing = self.extra.import_running.load(Ordering::Relaxed);
+                    let import_label = if is_importing {
+                        "Importing..."
+                    } else {
+                        "Import / Analyse"
+                    };
+                    if ui
+                        .add_enabled_ui(!is_importing, |ui| {
+                            pill_btn(ui, import_label, true, pal)
+                        })
+                        .inner
+                        .clicked()
                     {
                         let raw = self.import_url_input.trim().to_string();
                         if looks_like_spotify(&raw) {
-                            *self.import_status.lock().unwrap() = Some("Reading public Spotify playlist...".into());
-                            let client = self.player.youtube.client.clone();
-                            let p = self.player.clone();
-                            let st = self.import_status.clone();
-                            let running = self.extra.import_running.clone();
-                            let prog = self.extra.import_progress.clone();
-                            let egui_ctx = ctx.clone();
-                            running.store(true, Ordering::Relaxed);
-                            self.player.runtime.spawn(async move {
-                                match fetch_spotify_import(&client, &raw).await {
-                                    Ok((sp, trunc)) => {
-                                        let total = sp.songs.len();
-                                        *prog.lock().unwrap() = (0, total, 0);
-                                        let mut found = Vec::new();
-                                        let mut missed = 0usize;
-                                        for (i, song) in sp.songs.iter().enumerate() {
-                                            let q = format!("{} {}", song.t, song.a).trim().to_string();
-                                            let hits = p.youtube.search_songs(&q).await;
-                                            if let Some(h) = hits.into_iter().next() {
-                                                found.push(h);
-                                            } else {
-                                                missed += 1;
-                                            }
-                                            *prog.lock().unwrap() = (i + 1, total, missed);
-                                            *st.lock().unwrap() = Some(format!("Matching Spotify tracks on YTM: {}/{total} ({missed} missed)", i + 1));
-                                            egui_ctx.request_repaint();
-                                        }
-                                        if found.is_empty() {
-                                            *st.lock().unwrap() = Some("No Spotify songs matched on YouTube Music.".into());
-                                        } else {
-                                            let msg = if trunc {
-                                                format!("Imported {} tracks from '{}' (first 100 from Spotify embed).", found.len(), sp.name)
-                                            } else {
-                                                format!("Imported {} tracks into '{}'.", found.len(), sp.name)
-                                            };
-                                            p.save_mix_as_playlist(&sp.name, "Imported from Spotify", found);
-                                            *st.lock().unwrap() = Some(msg);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        *st.lock().unwrap() = Some(e);
-                                    }
-                                }
-                                running.store(false, Ordering::Relaxed);
-                                egui_ctx.request_repaint();
-                            });
-                        } else if raw.contains("list=") || (!raw.contains(' ') && !raw.contains('\n') && (raw.starts_with("PL") || raw.starts_with("VL") || raw.starts_with("OLAK"))) {
-                            let pid = extract_playlist_id(&raw);
-                            if !pid.is_empty() {
-                                *self.import_status.lock().unwrap() = Some("Fetching YouTube Music playlist...".into());
+                            if self
+                                .extra
+                                .import_running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                *self.import_status.lock().unwrap() =
+                                    Some("Reading public Spotify playlist...".into());
+                                *self.extra.import_progress.lock().unwrap() = (0, 0, 0);
+                                let client = self.player.youtube.client.clone();
                                 let p = self.player.clone();
                                 let st = self.import_status.clone();
+                                let running = self.extra.import_running.clone();
+                                let prog = self.extra.import_progress.clone();
+                                let egui_ctx = ctx.clone();
+                                self.player.runtime.spawn(async move {
+                                    match fetch_spotify_import_with_meta(&client, &raw).await {
+                                        Ok((sp, trunc, source_tag)) => {
+                                            let (found, missed) = match_songs_concurrently(
+                                                &p,
+                                                &sp.songs,
+                                                &prog,
+                                                &st,
+                                                &egui_ctx,
+                                                "Matching Spotify tracks on YTM",
+                                            )
+                                            .await;
+                                            if found.is_empty() {
+                                                *st.lock().unwrap() = Some(
+                                                    "No Spotify songs matched on YouTube Music."
+                                                        .into(),
+                                                );
+                                            } else {
+                                                let desc = format!(
+                                                    "Imported from Spotify [{source_tag}]"
+                                                );
+                                                let n = found.len();
+                                                let updated = p.upsert_imported_playlist(
+                                                    &sp.name,
+                                                    &desc,
+                                                    Some(&source_tag),
+                                                    found,
+                                                );
+                                                let verb = if updated {
+                                                    "Updated existing"
+                                                } else {
+                                                    "Imported"
+                                                };
+                                                let tail = if trunc {
+                                                    " (first 100 from Spotify embed)"
+                                                } else {
+                                                    ""
+                                                };
+                                                let miss_txt = if missed > 0 {
+                                                    format!(", {missed} missed")
+                                                } else {
+                                                    String::new()
+                                                };
+                                                *st.lock().unwrap() = Some(format!(
+                                                    "{verb} '{name}' with {n} tracks{miss_txt}{tail}.",
+                                                    name = sp.name
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            *st.lock().unwrap() = Some(e);
+                                        }
+                                    }
+                                    running.store(false, Ordering::Release);
+                                    egui_ctx.request_repaint();
+                                });
+                            }
+                        } else if raw.contains("list=")
+                            || (!raw.contains(' ')
+                                && !raw.contains('\n')
+                                && (raw.starts_with("PL")
+                                    || raw.starts_with("VL")
+                                    || raw.starts_with("OLAK")))
+                        {
+                            let pid = extract_playlist_id(&raw);
+                            if !pid.is_empty()
+                                && self
+                                    .extra
+                                    .import_running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                *self.import_status.lock().unwrap() =
+                                    Some("Fetching YouTube Music playlist...".into());
+                                *self.extra.import_progress.lock().unwrap() = (0, 0, 0);
+                                let p = self.player.clone();
+                                let st = self.import_status.clone();
+                                let running = self.extra.import_running.clone();
                                 let egui_ctx = ctx.clone();
                                 self.player.runtime.spawn(async move {
                                     let tracks = p.youtube.fetch_playlist_tracks(&pid).await;
                                     if tracks.is_empty() {
-                                        *st.lock().unwrap() = Some("Could not find public tracks for that playlist.".into());
+                                        *st.lock().unwrap() = Some(
+                                            "Could not find public tracks for that playlist."
+                                                .into(),
+                                        );
                                     } else {
                                         let n = tracks.len();
-                                        p.save_mix_as_playlist(&format!("Imported Playlist ({n})"), "Imported from YouTube Music", tracks);
-                                        *st.lock().unwrap() = Some(format!("Imported {n} songs into a new playlist."));
+                                        let source_tag = format!("ytm:playlist:{pid}");
+                                        let desc = format!(
+                                            "Imported from YouTube Music [{source_tag}]"
+                                        );
+                                        let updated = p.upsert_imported_playlist(
+                                            &format!("Imported Playlist ({n})"),
+                                            &desc,
+                                            Some(&source_tag),
+                                            tracks,
+                                        );
+                                        let verb = if updated { "Updated" } else { "Imported" };
+                                        *st.lock().unwrap() = Some(format!(
+                                            "{verb} playlist with {n} songs."
+                                        ));
                                     }
+                                    running.store(false, Ordering::Release);
                                     egui_ctx.request_repaint();
                                 });
                             }
-                        } else if let Some((pl, kind)) = parse_import_text(&raw, "Imported Playlist") {
+                        } else if let Some((pl, kind)) = parse_import_text(&raw, "Imported Playlist")
+                        {
                             self.extra.import_name = pl.name.clone();
                             self.extra.import_kind = kind.into();
                             self.extra.import_parsed = Some(pl);
                             self.extra.import_notice.clear();
                         } else {
-                            *self.import_status.lock().unwrap() = Some("Unrecognized link, FRFPL1 code, CSV, or song list.".into());
+                            *self.import_status.lock().unwrap() = Some(
+                                "Unrecognized link, FRFPL1 code, CSV, or song list.".into(),
+                            );
                         }
                     }
                 });
+
+                if self.extra.import_running.load(Ordering::Relaxed) {
+                    let (done, total, _missed) = *self.extra.import_progress.lock().unwrap();
+                    if total > 0 {
+                        ui.add_space(8.0);
+                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(f32::INFINITY)
+                                .fill(pal.highlight),
+                        );
+                    }
+                }
 
                 if let Some(pl) = self.extra.import_parsed.clone() {
                     ui.add_space(10.0);
@@ -1842,38 +1931,54 @@ impl FrfNativeApp {
                     ui.add_space(6.0);
                     if !self.extra.import_running.load(Ordering::Relaxed)
                         && pill_btn(ui, "Add to Library Now", true, pal).clicked()
+                        && self
+                            .extra
+                            .import_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
                     {
-                        let target_name = if self.extra.import_name.trim().is_empty() { pl.name.clone() } else { self.extra.import_name.trim().to_string() };
+                        let target_name = if self.extra.import_name.trim().is_empty() {
+                            pl.name.clone()
+                        } else {
+                            self.extra.import_name.trim().to_string()
+                        };
                         let p = self.player.clone();
                         let st = self.import_status.clone();
                         let running = self.extra.import_running.clone();
+                        let prog = self.extra.import_progress.clone();
                         let egui_ctx = ctx.clone();
-                        running.store(true, Ordering::Relaxed);
                         self.extra.import_parsed = None;
                         self.player.runtime.spawn(async move {
-                            let mut found = Vec::new();
-                            let total = pl.songs.len();
-                            for (i, song) in pl.songs.iter().enumerate() {
-                                if let Some(direct) = shared_song_to_direct_track(song) {
-                                    found.push(direct);
-                                } else {
-                                    let q = format!("{} {}", song.t, song.a).trim().to_string();
-                                    let hits = p.youtube.search_songs(&q).await;
-                                    if let Some(h) = hits.into_iter().next() {
-                                        found.push(h);
-                                    }
-                                }
-                                *st.lock().unwrap() = Some(format!("Importing: {}/{total}", i + 1));
-                                egui_ctx.request_repaint();
-                            }
+                            let (found, missed) = match_songs_concurrently(
+                                &p,
+                                &pl.songs,
+                                &prog,
+                                &st,
+                                &egui_ctx,
+                                "Importing",
+                            )
+                            .await;
                             if !found.is_empty() {
                                 let n = found.len();
-                                p.save_mix_as_playlist(&target_name, "Imported playlist", found);
-                                *st.lock().unwrap() = Some(format!("Created '{target_name}' with {n} songs."));
+                                let updated = p.upsert_imported_playlist(
+                                    &target_name,
+                                    "Imported playlist",
+                                    None,
+                                    found,
+                                );
+                                let verb = if updated { "Updated" } else { "Created" };
+                                let miss_txt = if missed > 0 {
+                                    format!(" ({missed} missed)")
+                                } else {
+                                    String::new()
+                                };
+                                *st.lock().unwrap() = Some(format!(
+                                    "{verb} '{target_name}' with {n} songs{miss_txt}."
+                                ));
                             } else {
                                 *st.lock().unwrap() = Some("No matching tracks found.".into());
                             }
-                            running.store(false, Ordering::Relaxed);
+                            running.store(false, Ordering::Release);
                             egui_ctx.request_repaint();
                         });
                     }
@@ -3328,6 +3433,110 @@ pub(crate) fn stamp_next_unstamped_lrc_line(buf: &mut String, stamp: &str) {
         out.push(format!("{stamp} "));
     }
     *buf = out.join("\n");
+}
+
+/// Matches Spotify/CSV/TXT song lists against YouTube Music concurrently (bounded to 6 in-flight
+/// requests) while preserving original playlist order, deduplicating repeated queries, and scoring
+/// candidates by title, artist, duration, and variant penalties so wrong versions are rejected.
+async fn match_songs_concurrently(
+    player: &Arc<crate::native_player::NativePlayer>,
+    songs: &[SharedSong],
+    prog: &Arc<Mutex<(usize, usize, usize)>>,
+    status: &Arc<Mutex<Option<String>>>,
+    egui_ctx: &egui::Context,
+    label: &str,
+) -> (Vec<Track>, usize) {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Semaphore;
+    use tokio::task::JoinSet;
+
+    let total = songs.len();
+    *prog.lock().unwrap() = (0, total, 0);
+    if total == 0 {
+        return (Vec::new(), 0);
+    }
+
+    // Resolve direct FRFPL1 video IDs immediately and deduplicate identical search entries.
+    let mut results: Vec<Option<Track>> = vec![None; total];
+    let mut unique_groups: HashMap<String, (SharedSong, Vec<usize>)> = HashMap::new();
+    let done = Arc::new(AtomicUsize::new(0));
+    let missed = Arc::new(AtomicUsize::new(0));
+
+    for (i, song) in songs.iter().enumerate() {
+        if let Some(direct) = shared_song_to_direct_track(song) {
+            results[i] = Some(direct);
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            *prog.lock().unwrap() = (d, total, missed.load(Ordering::Relaxed));
+            continue;
+        }
+        let q = spotify_search_query(song);
+        let key = format!("{}|{}", q.to_ascii_lowercase(), song.d.unwrap_or(0));
+        unique_groups
+            .entry(key)
+            .or_insert_with(|| (song.clone(), Vec::new()))
+            .1
+            .push(i);
+    }
+
+    if !unique_groups.is_empty() {
+        let sem = Arc::new(Semaphore::new(6));
+        let mut set = JoinSet::new();
+        for (_key, (song, indices)) in unique_groups {
+            let p = player.clone();
+            let sem_c = sem.clone();
+            let prog_c = prog.clone();
+            let st_c = status.clone();
+            let done_c = done.clone();
+            let missed_c = missed.clone();
+            let ctx_c = egui_ctx.clone();
+            let lbl = label.to_string();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let q1 = spotify_search_query(&song);
+                let hits1 = p.youtube.search_songs_for_match(&q1, false).await;
+                let mut best = pick_best_track_match(&song, &hits1);
+
+                // If the Songs shelf missed or scored poorly, try one broader fallback query.
+                let need_fallback = best.as_ref().map_or(true, |(_, score)| *score < 35);
+                if need_fallback {
+                    let q2 = spotify_fallback_query(&song);
+                    let hits2 = p.youtube.search_songs_for_match(&q2, true).await;
+                    let alt = pick_best_track_match(&song, &hits2);
+                    if let Some((alt_t, alt_s)) = alt {
+                        if best.as_ref().map_or(true, |(_, bs)| alt_s > *bs) {
+                            best = Some((alt_t, alt_s));
+                        }
+                    }
+                }
+
+                // Require a positive score when we have artist/title metadata to avoid wild mismatches.
+                let matched = best.and_then(|(t, s)| (s >= 10).then_some(t));
+                let count = indices.len();
+                let d = done_c.fetch_add(count, Ordering::Relaxed) + count;
+                let m = if matched.is_none() {
+                    missed_c.fetch_add(count, Ordering::Relaxed) + count
+                } else {
+                    missed_c.load(Ordering::Relaxed)
+                };
+                *prog_c.lock().unwrap() = (d, total, m);
+                *st_c.lock().unwrap() = Some(format!("{lbl}: {d}/{total} ({m} missed)"));
+                ctx_c.request_repaint();
+                (indices, matched)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok((indices, Some(track))) = res {
+                for idx in indices {
+                    results[idx] = Some(track.clone());
+                }
+            }
+        }
+    }
+
+    let found: Vec<Track> = results.into_iter().flatten().collect();
+    let total_missed = total.saturating_sub(found.len());
+    *prog.lock().unwrap() = (total, total, total_missed);
+    (found, total_missed)
 }
 
 #[cfg(test)]

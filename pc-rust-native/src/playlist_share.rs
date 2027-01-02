@@ -347,6 +347,15 @@ pub async fn fetch_spotify_import(
     client: &reqwest::Client,
     text: &str,
 ) -> Result<(SharedPlaylist, bool), String> {
+    fetch_spotify_import_with_meta(client, text)
+        .await
+        .map(|(pl, trunc, _)| (pl, trunc))
+}
+
+pub async fn fetch_spotify_import_with_meta(
+    client: &reqwest::Client,
+    text: &str,
+) -> Result<(SharedPlaylist, bool, String), String> {
     let mut link = parse_spotify_link(text);
     if link.is_none() {
         if let Some(short) = text
@@ -369,6 +378,7 @@ pub async fn fetch_spotify_import(
     let Some((kind, id)) = link else {
         return Err("Not a recognized Spotify playlist, album, or track URL.".into());
     };
+    let source_tag = format!("spotify:{kind}:{id}");
     let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
     let html = client
         .get(&embed_url)
@@ -399,15 +409,16 @@ pub async fn fetch_spotify_import(
         .get("name")
         .or_else(|| entity.get("title"))
         .and_then(|v| v.as_str())
-        .unwrap_or("Spotify Playlist")
-        .to_string();
+        .map(clean_spotify_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Spotify Playlist".to_string());
 
     let mut songs = Vec::new();
     if kind == "track" {
         let subtitle = entity
             .get("subtitle")
             .and_then(|v| v.as_str())
-            .map(|s| s.replace('\u{00a0}', " "))
+            .map(clean_spotify_text)
             .unwrap_or_default();
         let dur_ms = entity.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
         songs.push(SharedSong {
@@ -418,20 +429,22 @@ pub async fn fetch_spotify_import(
         });
     } else if let Some(list) = entity.get("trackList").and_then(|v| v.as_array()) {
         for item in list {
-            let Some(t) = item.get("title").and_then(|v| v.as_str()) else {
+            let Some(raw_t) = item.get("title").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let t = clean_spotify_text(raw_t);
+            if t.is_empty() {
+                continue;
+            }
             let a = item
                 .get("subtitle")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .replace('\u{00a0}', " ")
-                .trim()
-                .to_string();
+                .map(clean_spotify_text)
+                .unwrap_or_default();
             let dur_ms = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
             songs.push(SharedSong {
                 id: None,
-                t: t.trim().to_string(),
+                t,
                 a,
                 d: (dur_ms > 0).then(|| dur_ms / 1000),
             });
@@ -441,7 +454,268 @@ pub async fn fetch_spotify_import(
         return Err("This Spotify link had no readable tracks.".into());
     }
     let maybe_truncated = kind == "playlist" && songs.len() >= 100;
-    Ok((SharedPlaylist { name: title, songs }, maybe_truncated))
+    Ok((SharedPlaylist { name: title, songs }, maybe_truncated, source_tag))
+}
+
+fn clean_spotify_text(s: &str) -> String {
+    s.replace('\u{00a0}', " ")
+        .replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Strips soundtrack suffixes, remaster tags, and featured-artist clauses for cleaner matching.
+pub fn clean_song_title_for_match(title: &str) -> String {
+    let mut s = clean_spotify_text(title);
+    for sep in [" - ", " — ", " – "] {
+        if let Some((head, tail)) = s.split_once(sep) {
+            let tl = tail.to_ascii_lowercase();
+            let drop_tail = tl.starts_with("from ")
+                || tl.starts_with("remaster")
+                || tl.contains("remaster")
+                || tl.starts_with("bonus track")
+                || tl.starts_with("single version")
+                || tl.starts_with("album version")
+                || tl.starts_with("original mix")
+                || tl.starts_with("feat.")
+                || tl.starts_with("ft.")
+                || tl.starts_with("with ");
+            if drop_tail && !head.trim().is_empty() {
+                s = head.trim().to_string();
+                break;
+            }
+        }
+    }
+    // Drop parenthetical/bracketed feat., remaster, or soundtrack annotations while keeping core title.
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+                let il = inner.to_ascii_lowercase();
+                let strip = il.starts_with("feat.")
+                    || il.starts_with("feat ")
+                    || il.starts_with("ft.")
+                    || il.starts_with("ft ")
+                    || il.starts_with("with ")
+                    || il.starts_with("from ")
+                    || il.contains("remaster")
+                    || il.contains("explicit")
+                    || il.contains("bonus track");
+                if strip {
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        s
+    } else {
+        cleaned
+    }
+}
+
+pub fn split_artists_for_match(artists: &str) -> Vec<String> {
+    let norm = clean_spotify_text(artists).replace(" feat. ", ",").replace(" ft. ", ",");
+    let mut out = Vec::new();
+    for part in norm.split([',', ';', '&']) {
+        let p = part.trim();
+        if !p.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+pub fn spotify_search_query(song: &SharedSong) -> String {
+    let title = clean_song_title_for_match(&song.t);
+    let primary = split_artists_for_match(&song.a)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if primary.is_empty() {
+        title
+    } else {
+        format!("{title} {primary}")
+    }
+}
+
+pub fn spotify_fallback_query(song: &SharedSong) -> String {
+    let raw_t = clean_spotify_text(&song.t);
+    let primary = split_artists_for_match(&song.a)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if primary.is_empty() {
+        raw_t
+    } else {
+        format!("{raw_t} {primary}")
+    }
+}
+
+fn norm_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in clean_spotify_text(s).chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn norm_phrase(s: &str) -> String {
+    norm_tokens(s).join(" ")
+}
+
+fn token_overlap_ratio(needle: &[String], hay: &[String]) -> f32 {
+    if needle.is_empty() || hay.is_empty() {
+        return 0.0;
+    }
+    let hits = needle.iter().filter(|t| hay.contains(t)).count();
+    hits as f32 / needle.len() as f32
+}
+
+/// Scores how accurately a YouTube Music candidate matches a Spotify/CSV/text track entry.
+pub fn score_track_match(song: &SharedSong, cand: &Track) -> i32 {
+    let mut score = 0i32;
+
+    let want_title_clean = norm_phrase(&clean_song_title_for_match(&song.t));
+    let want_title_raw = norm_phrase(&song.t);
+    let cand_title_clean = norm_phrase(&clean_song_title_for_match(&cand.title));
+    let cand_title_raw = norm_phrase(&cand.title);
+
+    let want_tokens = norm_tokens(&clean_song_title_for_match(&song.t));
+    let cand_tokens = norm_tokens(&cand.title);
+    let title_cov = token_overlap_ratio(&want_tokens, &cand_tokens);
+    let rev_cov = token_overlap_ratio(&cand_tokens, &want_tokens);
+
+    if !want_title_clean.is_empty() && cand_title_clean == want_title_clean {
+        score += 60;
+    } else if !want_title_raw.is_empty() && cand_title_raw == want_title_raw {
+        score += 65;
+    } else if title_cov >= 0.99 && rev_cov >= 0.55 {
+        score += 45;
+    } else if title_cov >= 0.75 {
+        score += 28;
+    } else if title_cov >= 0.5 {
+        score += 10;
+    } else {
+        score -= 40;
+    }
+
+    // Artist matching across comma/ampersand-separated Spotify artists.
+    let want_artists = split_artists_for_match(&song.a);
+    let cand_artist_norm = norm_phrase(&cand.artist);
+    let cand_combined = format!("{cand_artist_norm} {cand_title_raw}");
+    if !want_artists.is_empty() {
+        let primary_tokens = norm_tokens(&want_artists[0]);
+        let cand_artist_tokens = norm_tokens(&cand.artist);
+        let primary_hit = !primary_tokens.is_empty()
+            && (cand_artist_norm.contains(&primary_tokens.join(" "))
+                || token_overlap_ratio(&primary_tokens, &cand_artist_tokens) >= 0.6);
+        let any_hit = want_artists.iter().any(|a| {
+            let ap = norm_phrase(a);
+            !ap.is_empty() && cand_combined.contains(&ap)
+        });
+        if primary_hit {
+            score += 40;
+        } else if any_hit {
+            score += 22;
+        } else {
+            score -= 35;
+        }
+    }
+
+    // Duration proximity is the strongest guard against wrong edits, loops, and snippets.
+    if let Some(want_dur) = song.d.filter(|&d| d > 0) {
+        if cand.duration > 0.0 {
+            let diff = (cand.duration - want_dur as f64).abs();
+            if diff <= 3.0 {
+                score += 40;
+            } else if diff <= 8.0 {
+                score += 24;
+            } else if diff <= 15.0 {
+                score += 8;
+            } else if diff > 75.0 {
+                score -= 60;
+            } else if diff > 30.0 {
+                score -= 25;
+            }
+        }
+    }
+
+    // Reject unwanted variants when they were NOT requested in the original song title.
+    let want_low = clean_spotify_text(&song.t).to_ascii_lowercase();
+    let cand_low = clean_spotify_text(&cand.title).to_ascii_lowercase();
+    const VARIANT_PENALTIES: &[(&str, i32)] = &[
+        ("karaoke", 60),
+        ("instrumental", 55),
+        ("nightcore", 60),
+        ("slowed", 55),
+        ("sped up", 55),
+        ("8d audio", 55),
+        ("bass boosted", 45),
+        ("reverb", 45),
+        ("tribute", 55),
+        ("cover", 45),
+        ("lullaby", 55),
+        ("piano version", 45),
+        ("guitar version", 45),
+        ("tutorial", 60),
+        ("reaction", 60),
+        ("remix", 40),
+        ("acoustic", 35),
+        ("live", 35),
+        ("concert", 40),
+        ("extended", 28),
+        ("demo", 30),
+    ];
+    for &(kw, pen) in VARIANT_PENALTIES {
+        if cand_low.contains(kw) && !want_low.contains(kw) {
+            // Avoid penalizing legitimate titles containing "live" inside e.g. "Alive" or "Deliver".
+            let word_match = if kw == "live" || kw == "cover" || kw == "demo" {
+                norm_tokens(&cand_low).iter().any(|t| t == kw)
+            } else {
+                true
+            };
+            if word_match {
+                score -= pen;
+            }
+        }
+    }
+
+    score
+}
+
+pub fn pick_best_track_match(song: &SharedSong, candidates: &[Track]) -> Option<(Track, i32)> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            // Small tie-break preferring YouTube Music's higher-ranked result when scores tie.
+            let s = score_track_match(song, c);
+            (c, s, std::cmp::Reverse(idx))
+        })
+        .max_by_key(|&(_, s, rev_idx)| (s, rev_idx))
+        .map(|(c, s, _)| (c.clone(), s))
 }
 
 #[cfg(test)]
@@ -482,5 +756,61 @@ mod tests {
             parse_spotify_link("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123"),
             Some(("playlist".into(), "37i9dQZF1DXcBWIGoYBM5M".into()))
         );
+    }
+
+    #[test]
+    fn spotify_matching_cleans_queries_and_rejects_wrong_versions() {
+        let song = SharedSong {
+            id: None,
+            t: "Blinding Lights - 2020 Remaster".into(),
+            a: "The Weeknd,\u{00a0}Max Martin".into(),
+            d: Some(200),
+        };
+        assert_eq!(spotify_search_query(&song), "Blinding Lights The Weeknd");
+
+        let movie_song = SharedSong {
+            id: None,
+            t: "The End Of The World - From \u{201c}Avengers: Doomsday\u{201d}".into(),
+            a: "SIENNA SPIRO".into(),
+            d: Some(171),
+        };
+        assert_eq!(
+            spotify_search_query(&movie_song),
+            "The End Of The World SIENNA SPIRO"
+        );
+
+        let mk = |id: &str, title: &str, artist: &str, dur: f64| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration: dur,
+            url: String::new(),
+            cover_url: None,
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(id.into()),
+            genre: None,
+            added_at: 0,
+        };
+        let candidates = vec![
+            mk("bad1", "Blinding Lights (Slowed + Reverb)", "Random Edits", 240.0),
+            mk("bad2", "Blinding Lights Karaoke", "Sing King", 202.0),
+            mk("good", "Blinding Lights", "The Weeknd", 201.0),
+        ];
+        let (best, score) = pick_best_track_match(&song, &candidates).expect("match");
+        assert_eq!(best.id, "good");
+        assert!(score >= 100, "expected strong match score, got {score}");
+
+        // Should not penalize legitimate words like "Alive" containing substring "live".
+        let alive = SharedSong {
+            id: None,
+            t: "Alive".into(),
+            a: "Sia".into(),
+            d: Some(263),
+        };
+        let s_alive = score_track_match(&alive, &mk("a1", "Alive", "Sia", 263.0));
+        let s_live = score_track_match(&alive, &mk("a2", "Alive (Live)", "Sia", 263.0));
+        assert!(s_alive > s_live);
     }
 }

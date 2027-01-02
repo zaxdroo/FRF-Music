@@ -1305,6 +1305,45 @@ impl YouTubeEngine {
         Vec::new()
     }
 
+    /// Lightweight search tailored for bulk playlist imports (Spotify/CSV/TXT):
+    /// hits the YTM Songs shelf first and only fires the unfiltered fallback when requested and empty.
+    pub async fn search_songs_for_match(
+        self: &Arc<Self>,
+        query: &str,
+        allow_any_fallback: bool,
+    ) -> Vec<Track> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        {
+            let g = self.search_cache.lock().unwrap();
+            if let Some((cached, at)) = g.get(&q) {
+                if now_ms().saturating_sub(*at) < SEARCH_CACHE_TTL_MS && !cached.is_empty() {
+                    return cached.clone();
+                }
+            }
+        }
+        let mut tracks = self
+            .run_ytm_search(&q, Some("EgWKAQIIAWoKEAkQBRAKEAMQBA=="))
+            .await;
+        if tracks.is_empty() && allow_any_fallback {
+            tracks = self.run_ytm_search(&q, None).await;
+        }
+        if !tracks.is_empty() {
+            let mut g = self.search_cache.lock().unwrap();
+            let now = now_ms();
+            g.retain(|_, (_, at)| now.saturating_sub(*at) < SEARCH_CACHE_TTL_MS);
+            if g.len() >= 8 {
+                if let Some(oldest) = g.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert(q, (tracks.clone(), now));
+        }
+        tracks
+    }
+
     async fn run_ytm_search(&self, q: &str, params: Option<&str>) -> Vec<Track> {
         self.run_ytm_search_with_token(q, params).await.0
     }
