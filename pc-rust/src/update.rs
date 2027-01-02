@@ -11,9 +11,11 @@ use std::time::Duration;
 
 const RELEASES_API: &str =
     "https://api.github.com/repos/zaxslikesu456-ship-it/FRF-Music/releases?per_page=30";
-/// Downloads are only ever taken from this project's own releases.
-const DOWNLOAD_PREFIX: &str =
-    "https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/download/";
+/// Downloads are only ever taken from this project's own releases (both current and renamed owner).
+const DOWNLOAD_PREFIXES: &[&str] = &[
+    "https://github.com/zaxdroo/FRF-Music/releases/download/",
+    "https://github.com/zaxslikesu456-ship-it/FRF-Music/releases/download/",
+];
 /// Releases of this edition. The main app's releases are not offered here.
 const TAG_PREFIX: &str = "rust-v";
 
@@ -57,7 +59,7 @@ pub fn pick_release(releases: &serde_json::Value, suffix: &str, current: &str) -
             let url = asset["browser_download_url"].as_str()?;
             // No checksum, no install.
             let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?;
-            if !url.starts_with(DOWNLOAD_PREFIX) {
+            if !DOWNLOAD_PREFIXES.iter().any(|p| url.starts_with(p)) {
                 return None;
             }
             let release = Release {
@@ -98,7 +100,7 @@ pub async fn download(
     mut progress: impl FnMut(u8),
 ) -> Result<PathBuf, String> {
     use std::io::Write;
-    if !release.url.starts_with(DOWNLOAD_PREFIX) {
+    if !DOWNLOAD_PREFIXES.iter().any(|p| release.url.starts_with(p)) {
         return Err("Not an FRF Music release".to_string());
     }
     // No overall time limit (slow connections), but a stall gives up.
@@ -274,13 +276,15 @@ mod tests {
     #[test]
     fn offers_only_a_newer_release_of_this_edition_with_a_checksum() {
         let good = Some("sha256:AB12");
+        let prefix = DOWNLOAD_PREFIXES[0];
+        let old_prefix = DOWNLOAD_PREFIXES[1];
         let list = json!([
-            release("v9.9.9", "FRF-Music-9.9.9-windows.exe", good, DOWNLOAD_PREFIX),
-            release("rust-v7.0.2", "x-windows.exe", good, DOWNLOAD_PREFIX),
-            release("rust-v7.1.0", "x-windows.exe", good, DOWNLOAD_PREFIX),
-            release("rust-v7.3.0", "x-windows.exe", None, DOWNLOAD_PREFIX),
+            release("v9.9.9", "FRF-Music-9.9.9-windows.exe", good, prefix),
+            release("rust-v7.0.2", "x-windows.exe", good, prefix),
+            release("rust-v7.1.0", "x-windows.exe", good, old_prefix),
+            release("rust-v7.3.0", "x-windows.exe", None, prefix),
             release("rust-v7.4.0", "x-windows.exe", good, "https://example.com/"),
-            release("rust-v7.5.0", "x-android.apk", good, DOWNLOAD_PREFIX),
+            release("rust-v7.5.0", "x-android.apk", good, prefix),
         ]);
         let found = pick_release(&list, "-windows.exe", "7.0.2").unwrap();
         assert_eq!(found.version, "7.1.0");

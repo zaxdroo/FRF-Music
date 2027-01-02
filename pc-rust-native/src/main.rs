@@ -47,29 +47,20 @@ use tray_icon::{Icon as TrayIcon, MouseButton, MouseButtonState, TrayIconBuilder
 use ui::{FrfNativeApp, ShellCmd, GLOBAL_SHELL_QUEUE};
 use yt_native::YouTubeEngine;
 
-fn load_icons() -> (Option<IconData>, Option<TrayIcon>) {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("icon.png"));
-            candidates.push(dir.join("..\\..\\..\\src-tauri\\icons\\icon.png"));
-        }
-    }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src-tauri/icons/icon.png"));
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../src-tauri/icons/128x128.png");
 
-    for p in candidates {
-        if let Ok(img) = image::open(&p) {
-            let rgba = img.into_rgba8();
-            let (w, h) = rgba.dimensions();
-            let raw = rgba.into_raw();
-            let egui_icon = Some(IconData {
-                rgba: raw.clone(),
-                width: w,
-                height: h,
-            });
-            let tray_icon = TrayIcon::from_rgba(raw, w, h).ok();
-            return (egui_icon, tray_icon);
-        }
+fn load_icons() -> (Option<IconData>, Option<TrayIcon>) {
+    if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+        let rgba = img.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        let raw = rgba.into_raw();
+        let egui_icon = Some(IconData {
+            rgba: raw.clone(),
+            width: w,
+            height: h,
+        });
+        let tray_icon = TrayIcon::from_rgba(raw, w, h).ok();
+        return (egui_icon, tray_icon);
     }
     (None, None)
 }

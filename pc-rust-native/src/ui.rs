@@ -376,6 +376,7 @@ pub struct FrfNativeApp {
     hover_prefetch: Option<(String, f64)>,
     last_hover_prefetch_at: f64,
     last_window_title: String,
+    logo_tex: Option<egui::TextureHandle>,
 }
 
 impl FrfNativeApp {
@@ -644,6 +645,12 @@ impl FrfNativeApp {
             hover_prefetch: None,
             last_hover_prefetch_at: 0.0,
             last_window_title: String::from("FRF Music"),
+            logo_tex: image::load_from_memory(crate::APP_ICON_PNG).ok().map(|img| {
+                let rgba = img.into_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                egui_ctx.load_texture("frf_app_logo", color_img, egui::TextureOptions::LINEAR)
+            }),
         }
     }
 
@@ -2847,6 +2854,16 @@ impl FrfNativeApp {
     fn draw_sidebar_full(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &UiSnapshot, pal: &ThemePalette) {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
+            if let Some(ref tex) = self.logo_tex {
+                let (lr, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                ui.painter().image(
+                    tex.id(),
+                    lr,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.add_space(8.0);
+            }
             ui.label(RichText::new("FRF Music").strong().size(22.0).color(pal.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_btn(
@@ -6611,13 +6628,12 @@ impl FrfNativeApp {
                     if snap.is_shuffle { pal.highlight } else { pal.text_primary },
                     pal.card,
                 )
-                .on_hover_text("Shuffle Play")
+                .on_hover_text(if snap.is_shuffle { "Turn shuffle off" } else { "Shuffle play" })
                 .clicked()
                 {
-                    if !snap.is_shuffle {
-                        self.player.toggle_shuffle();
-                    }
-                    if !list.is_empty() {
+                    // A second press puts it back in order; the current song keeps playing.
+                    self.player.toggle_shuffle();
+                    if !snap.is_shuffle && !list.is_empty() {
                         self.player.play_queue(list.clone(), 0);
                     }
                 }
@@ -8757,8 +8773,30 @@ impl FrfNativeApp {
                 }
             }
             SettingsSection::Info => {
-                ui.label(RichText::new("FRF Music").size(18.0).strong().color(pal.text_primary));
-                ui.label(RichText::new("Version 7.0 • Pure-Rust Native Desktop Edition").size(13.0).color(pal.text_secondary));
+                ui.horizontal(|ui| {
+                    if let Some(ref tex) = self.logo_tex {
+                        let (lr, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        ui.painter().image(
+                            tex.id(),
+                            lr,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.add_space(10.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("FRF Music").size(18.0).strong().color(pal.text_primary));
+                        ui.label(
+                            RichText::new(concat!(
+                                "Version ",
+                                env!("CARGO_PKG_VERSION"),
+                                " • Pure-Rust Native Desktop Edition"
+                            ))
+                            .size(13.0)
+                            .color(pal.text_secondary),
+                        );
+                    });
+                });
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new("Streams are resolved through YouTube Music and public Invidious instances. Downloaded songs are stored on your device for offline playback.")
@@ -10429,7 +10467,7 @@ impl FrfNativeApp {
         let lead = ((ui.available_width() - group_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(lead);
-            if icon_btn(ui, ("tr_shuf", tid, large), Icon::Shuffle, 30.0, 16.0, if snap.is_shuffle { pal.text_primary } else { pal.text_secondary }, pal.card).clicked() {
+            if icon_btn(ui, ("tr_shuf", tid, large), Icon::Shuffle, 30.0, 16.0, if snap.is_shuffle { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text(if snap.is_shuffle { "Shuffle is on" } else { "Shuffle is off" }).clicked() {
                 self.player.toggle_shuffle();
             }
             if large {
