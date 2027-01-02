@@ -13,32 +13,43 @@ pub fn sidebar_nav_btn(
 ) -> egui::Response {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    let bg = if active {
-        pal.card
-    } else if resp.hovered() {
-        with_alpha(pal.card, 140)
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let act_t = ui.ctx().animate_bool(btn_id.with("act"), active);
+    let bg_alpha = (act_t.max(hov_t * 0.58) * 255.0).round() as u8;
+    if bg_alpha > 1 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), with_alpha(pal.card, bg_alpha));
+    }
+    if act_t > 0.02 {
+        let ind_h = 20.0 * act_t;
+        let ind_r = Rect::from_center_size(
+            Pos2::new(rect.left() + 3.0, rect.center().y),
+            Vec2::new(3.0, ind_h),
+        );
+        ui.painter().rect_filled(
+            ind_r,
+            CornerRadius::same(2),
+            with_alpha(pal.highlight, (act_t * 255.0).round() as u8),
+        );
+    }
 
+    let nudge = hov_t * 2.0 + act_t * 2.5;
     let col = if active {
-        pal.highlight
-    } else if resp.hovered() {
-        pal.text_primary
+        blend(pal.text_primary, pal.highlight, act_t)
     } else {
-        pal.text_secondary
+        blend(pal.text_secondary, pal.text_primary, hov_t)
     };
     icons::paint(
         ui.painter(),
         ico,
-        Pos2::new(rect.left() + 20.0, rect.center().y),
-        18.0,
+        Pos2::new(rect.left() + 20.0 + nudge, rect.center().y),
+        18.0 + hov_t * 0.8,
         col,
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 44.0, rect.center().y),
+        Pos2::new(rect.left() + 44.0 + nudge, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(15.0),
@@ -60,21 +71,28 @@ pub fn sidebar_playlist_btn(
 ) -> egui::Response {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    let bg = if active {
-        pal.card
-    } else if resp.hovered() {
-        with_alpha(pal.card, 140)
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let act_t = ui.ctx().animate_bool(btn_id.with("act"), active);
+    let bg_alpha = (act_t.max(hov_t * 0.58) * 255.0).round() as u8;
+    if bg_alpha > 1 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), with_alpha(pal.card, bg_alpha));
+    }
+    if act_t > 0.02 {
+        let ind_r = Rect::from_center_size(
+            Pos2::new(rect.left() + 2.5, rect.center().y),
+            Vec2::new(2.5, 16.0 * act_t),
+        );
+        ui.painter().rect_filled(
+            ind_r,
+            CornerRadius::same(2),
+            with_alpha(pal.highlight, (act_t * 255.0).round() as u8),
+        );
+    }
 
-    let col = if active || resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_secondary
-    };
+    let col = blend(pal.text_secondary, pal.text_primary, act_t.max(hov_t));
 
     if let Some(tex) = cover {
         let cr = Rect::from_center_size(
@@ -130,10 +148,15 @@ pub fn collection_list_row(
 ) -> egui::Response {
     let w = ui.available_width().max(240.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), with_alpha(pal.card, 210));
+    let row_id = Id::new(id);
+    let resp = ui.interact(rect, row_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(row_id.with("hov"), resp.hovered());
+    if hov_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            with_alpha(pal.card, (hov_t * 210.0).round() as u8),
+        );
     }
     let cr = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 7.0), Vec2::splat(44.0));
     paint_rounded_cover(
@@ -161,9 +184,9 @@ pub fn collection_list_row(
     icons::paint(
         ui.painter(),
         Icon::ChevronRight,
-        Pos2::new(rect.right() - 18.0, rect.center().y),
+        Pos2::new(rect.right() - 18.0 + hov_t * 3.0, rect.center().y),
         15.0,
-        pal.text_secondary,
+        blend(pal.text_secondary, pal.text_primary, hov_t),
     );
     resp
 }
@@ -178,12 +201,20 @@ pub fn icon_btn(
     hover_bg: Color32,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .circle_filled(rect.center(), box_size * 0.48, with_alpha(hover_bg, 210));
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let press_t = ui.ctx().animate_bool(btn_id.with("prs"), resp.is_pointer_button_down_on());
+    if hov_t > 0.01 {
+        let r = box_size * (0.42 + 0.06 * hov_t - 0.04 * press_t);
+        ui.painter().circle_filled(
+            rect.center(),
+            r,
+            with_alpha(hover_bg, (hov_t * 215.0).round() as u8),
+        );
     }
-    icons::paint(ui.painter(), ico, rect.center(), icon_size, color);
+    let scale = 1.0 + 0.07 * hov_t - 0.14 * press_t;
+    icons::paint(ui.painter(), ico, rect.center(), icon_size * scale, color);
     resp
 }
 
@@ -197,15 +228,15 @@ pub fn icon_circle_btn(
     fg: Color32,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    let fill = if resp.hovered() {
-        blend(bg, Color32::WHITE, 0.12)
-    } else {
-        bg
-    };
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let press_t = ui.ctx().animate_bool(btn_id.with("prs"), resp.is_pointer_button_down_on());
+    let fill = blend(bg, Color32::WHITE, 0.14 * hov_t);
+    let scale = 1.0 + 0.06 * hov_t - 0.12 * press_t;
     ui.painter()
-        .circle_filled(rect.center(), box_size * 0.48, fill);
-    icons::paint(ui.painter(), ico, rect.center(), icon_size, fg);
+        .circle_filled(rect.center(), box_size * 0.48 * scale, fill);
+    icons::paint(ui.painter(), ico, rect.center(), icon_size * scale, fg);
     resp
 }
 
@@ -219,12 +250,19 @@ pub fn paint_action_icon_at(
     tooltip: &str,
 ) -> egui::Response {
     let rect = Rect::from_center_size(center, Vec2::splat(26.0));
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .circle_filled(center, 13.0, with_alpha(hover_bg, 230));
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let press_t = ui.ctx().animate_bool(btn_id.with("prs"), resp.is_pointer_button_down_on());
+    if hov_t > 0.01 {
+        ui.painter().circle_filled(
+            center,
+            11.0 + 2.0 * hov_t - 1.5 * press_t,
+            with_alpha(hover_bg, (hov_t * 230.0).round() as u8),
+        );
     }
-    icons::paint(ui.painter(), ico, center, 14.5, color);
+    let scale = 1.0 + 0.08 * hov_t - 0.14 * press_t;
+    icons::paint(ui.painter(), ico, center, 14.5 * scale, color);
     resp.on_hover_text(tooltip)
 }
 
@@ -236,14 +274,21 @@ pub fn accent_circle_btn(
     pal: &ThemePalette,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let resp = ui.interact(rect, Id::new(id), Sense::click());
-    let r = if resp.hovered() {
-        size * 0.52
-    } else {
-        size * 0.48
-    };
+    let btn_id = Id::new(id);
+    let resp = ui.interact(rect, btn_id, Sense::click());
+    let hov_t = ui.ctx().animate_bool(btn_id.with("hov"), resp.hovered());
+    let press_t = ui.ctx().animate_bool(btn_id.with("prs"), resp.is_pointer_button_down_on());
+    let scale = 1.0 + 0.07 * hov_t - 0.12 * press_t;
+    let r = size * 0.48 * scale;
+    if hov_t > 0.02 {
+        ui.painter().circle_filled(
+            rect.center(),
+            r + 4.5 * hov_t,
+            with_alpha(pal.highlight, (hov_t * 62.0).round() as u8),
+        );
+    }
     ui.painter().circle_filled(rect.center(), r, pal.highlight);
-    icons::paint(ui.painter(), ico, rect.center(), size * 0.44, pal.text_inverse);
+    icons::paint(ui.painter(), ico, rect.center(), size * 0.44 * scale, pal.text_inverse);
     resp
 }
 
@@ -510,21 +555,47 @@ pub fn show_modal_dialog_ordered(
     let modal_id = Id::new(id);
     let mut close_req = false;
 
+    let now = ctx.input(|i| i.time);
+    let cur_frame = ctx.cumulative_frame_nr();
+    let (last_frame, open_at) = ctx.data(|d| {
+        d.get_temp::<(u64, f64)>(modal_id.with("anim_open"))
+            .unwrap_or((0, now))
+    });
+    let open_at = if cur_frame > last_frame.saturating_add(2) {
+        now
+    } else {
+        open_at
+    };
+    ctx.data_mut(|d| d.insert_temp(modal_id.with("anim_open"), (cur_frame, open_at)));
+    let anim_dur = ctx.global_style().animation_time.max(0.0);
+    let raw_p = if anim_dur <= 0.001 {
+        1.0
+    } else {
+        ((now - open_at) as f32 / anim_dur).clamp(0.0, 1.0)
+    };
+    let ease = 1.0 - (1.0 - raw_p).powi(3);
+    if raw_p < 1.0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
     let frame = egui::Frame::NONE
-        .fill(pal.surface)
-        .stroke(Stroke::new(1.0_f32, pal.border))
+        .fill(with_alpha(pal.surface, (255.0 * (0.45 + 0.55 * ease)).round() as u8))
+        .stroke(Stroke::new(
+            1.0_f32,
+            with_alpha(pal.border, (255.0 * ease).round() as u8),
+        ))
         .corner_radius(CornerRadius::same(22))
         .inner_margin(egui::Margin::same(0))
         .shadow(egui::Shadow {
-            offset: [0, 12],
-            blur: 32,
+            offset: [0, (18.0 - 6.0 * ease).round() as i8],
+            blur: (18.0 + 14.0 * ease).round() as u8,
             spread: 4,
-            color: Color32::from_black_alpha(150),
+            color: Color32::from_black_alpha((150.0 * ease).round() as u8),
         });
 
     let mresp = egui::Modal::new(modal_id)
         .area(egui::Modal::default_area(modal_id).order(order))
-        .backdrop_color(Color32::from_black_alpha(178))
+        .backdrop_color(Color32::from_black_alpha((178.0 * ease).round() as u8))
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(dialog_w);

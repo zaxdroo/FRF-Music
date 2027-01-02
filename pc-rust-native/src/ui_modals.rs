@@ -409,30 +409,72 @@ impl FrfNativeApp {
         self.draw_import_songs_modal(ctx, pal, now_s);
         self.draw_alarm_ringing_modal(ctx, pal);
 
-        // Floating confirmation / download / error status banner
-        let banner_msg = if let Some((msg, until)) = self.extra.toast.clone() {
+        // Floating confirmation / download / error status banner with smooth slide + fade + timer bar
+        let toast_info = if let Some((msg, until)) = self.extra.toast.clone() {
             if now_s < until {
-                Some(msg)
+                Some((msg, Some((3.2 - (until - now_s), until - now_s))))
             } else {
                 self.extra.toast = None;
-                snap.download_status.clone()
+                snap.download_status.clone().map(|m| (m, None))
             }
         } else {
-            snap.download_status.clone()
+            snap.download_status.clone().map(|m| (m, None))
         };
-        if let Some(msg) = banner_msg {
+        if let Some((msg, timing)) = toast_info {
+            let anim_dur = ctx.global_style().animation_time.max(0.0);
+            let (alpha_f, y_offset, progress_opt) = match timing {
+                Some((age, rem)) if anim_dur > 0.001 => {
+                    let enter = (age as f32 / 0.22).clamp(0.0, 1.0);
+                    let enter_e = 1.0 - (1.0 - enter).powi(3);
+                    let exit = (rem as f32 / 0.28).clamp(0.0, 1.0);
+                    let exit_e = exit * exit * (3.0 - 2.0 * exit);
+                    let vis = enter_e.min(exit_e);
+                    if enter < 1.0 || rem < 0.30 {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                    }
+                    (vis, -54.0 - 22.0 * vis, Some((rem as f32 / 3.2).clamp(0.0, 1.0)))
+                }
+                Some((_, rem)) => (1.0, -76.0, Some((rem as f32 / 3.2).clamp(0.0, 1.0))),
+                None => (1.0, -76.0, None),
+            };
             egui::Area::new(egui::Id::new("frf_toast"))
                 .order(egui::Order::Tooltip)
-                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0))
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, y_offset))
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(pal.card)
-                        .stroke(Stroke::new(1.0_f32, pal.highlight))
+                    let a = (alpha_f * 255.0).round() as u8;
+                    let resp = egui::Frame::NONE
+                        .fill(with_alpha(pal.card, (alpha_f * 246.0).round() as u8))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(pal.highlight, (alpha_f * 210.0).round() as u8)))
                         .corner_radius(CornerRadius::same(20))
                         .inner_margin(egui::Margin::symmetric(16, 8))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_black_alpha((alpha_f * 130.0).round() as u8),
+                        })
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).strong().size(13.0).color(pal.text_primary));
+                            ui.label(
+                                RichText::new(msg)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(with_alpha(pal.text_primary, a)),
+                            );
                         });
+                    if let Some(frac) = progress_opt {
+                        let r = resp.response.rect;
+                        let pad = 14.0_f32;
+                        let bw = (r.width() - pad * 2.0).max(0.0) * frac;
+                        if bw > 1.0 {
+                            let y = r.bottom() - 2.5;
+                            ui.painter().line_segment(
+                                [Pos2::new(r.left() + pad, y), Pos2::new(r.left() + pad + bw, y)],
+                                Stroke::new(2.0_f32, with_alpha(pal.highlight, (alpha_f * 180.0).round() as u8)),
+                            );
+                        }
+                    }
                 });
         }
     }

@@ -382,6 +382,10 @@ pub struct FrfNativeApp {
     // Runtime animation / scrubbing / speculative hover prefetch
     vinyl_angle: f32,
     last_frame_time: f64,
+    last_view_hash: u64,
+    view_changed_at: f64,
+    last_cover_track_id: String,
+    cover_pop_at: f64,
     scrubbing_time: Option<f64>,
     hover_prefetch: Option<(String, f64)>,
     last_hover_prefetch_at: f64,
@@ -694,6 +698,10 @@ impl FrfNativeApp {
             yt_api_key_buf,
             vinyl_angle: 0.0,
             last_frame_time: 0.0,
+            last_view_hash: 0,
+            view_changed_at: -10.0,
+            last_cover_track_id: String::new(),
+            cover_pop_at: -10.0,
             scrubbing_time: None,
             hover_prefetch: None,
             last_hover_prefetch_at: 0.0,
@@ -1614,6 +1622,13 @@ impl FrfNativeApp {
             _ => 1.0_f32,
         };
         let reduced_motion = snap.settings.reduced_motion;
+        ctx.global_style_mut(|s| {
+            s.animation_time = if reduced_motion {
+                0.0
+            } else {
+                (0.20 / anim_mul).clamp(0.10, 0.36)
+            };
+        });
         let bg_anim = if reduced_motion {
             "off"
         } else {
@@ -3295,6 +3310,56 @@ impl FrfNativeApp {
                 }
             });
             ui.add_space(6.0);
+        }
+
+        let cur_view_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::mem::discriminant(&self.nav).hash(&mut h);
+            self.active_artist.hash(&mut h);
+            match &self.collection {
+                None => 0u8.hash(&mut h),
+                Some(CollectionKind::Favorites) => 1u8.hash(&mut h),
+                Some(CollectionKind::Downloads) => 2u8.hash(&mut h),
+                Some(CollectionKind::Recent) => 3u8.hash(&mut h),
+                Some(CollectionKind::Playlist(pid)) => {
+                    4u8.hash(&mut h);
+                    pid.hash(&mut h);
+                }
+                Some(CollectionKind::Album(a)) => {
+                    5u8.hash(&mut h);
+                    a.hash(&mut h);
+                }
+                Some(CollectionKind::ArtistLocal(a)) => {
+                    6u8.hash(&mut h);
+                    a.hash(&mut h);
+                }
+                Some(CollectionKind::Remote { browse_id, .. }) => {
+                    7u8.hash(&mut h);
+                    browse_id.hash(&mut h);
+                }
+                Some(CollectionKind::Mix { title, .. }) => {
+                    8u8.hash(&mut h);
+                    title.hash(&mut h);
+                }
+            }
+            self.settings_section.as_ref().map(std::mem::discriminant).hash(&mut h);
+            std::mem::discriminant(&self.lib_tab).hash(&mut h);
+            h.finish()
+        };
+        if self.last_view_hash != cur_view_hash {
+            self.last_view_hash = cur_view_hash;
+            self.view_changed_at = now_s as f64;
+        }
+        if !snap.settings.reduced_motion {
+            let elapsed = (now_s as f64 - self.view_changed_at).max(0.0) as f32;
+            let dur = 0.22_f32;
+            if elapsed < dur {
+                let p = (elapsed / dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - p).powi(3);
+                ui.add_space((1.0 - ease) * 12.0);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
 
         if let Some(artist) = self.active_artist.clone() {
@@ -10337,14 +10402,40 @@ impl FrfNativeApp {
             return;
         };
 
+        if self.last_cover_track_id != ct.id {
+            self.last_cover_track_id = ct.id.clone();
+            self.cover_pop_at = now_s as f64;
+        }
+        let cover_anim_scale = if snap.settings.reduced_motion {
+            1.0_f32
+        } else {
+            let elapsed = (now_s as f64 - self.cover_pop_at).max(0.0) as f32;
+            let pop_p = (elapsed / 0.32).clamp(0.0, 1.0);
+            if pop_p < 1.0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            let pop_e = 1.0 - (1.0 - pop_p).powi(3);
+            let lift = ctx.animate_bool(Id::new("np_cover_play_lift"), snap.is_playing);
+            (0.92 + 0.08 * pop_e) * (0.97 + 0.03 * lift)
+        };
         let vinyl_radius = (ui.available_width() * 0.37).clamp(72.0, 114.0);
         let (disc_rect, disc_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), vinyl_radius * 2.15), Sense::click());
         let halo_color = art_pal.map(|a| a.accent).unwrap_or(pal.highlight);
         if self.square_cover_art {
-            let sq = Rect::from_center_size(disc_rect.center(), Vec2::splat(vinyl_radius * 1.95));
+            let breathe = if snap.is_playing && !snap.settings.reduced_motion {
+                (now_s * 2.2).sin() * 0.5 + 0.5
+            } else {
+                0.0
+            };
+            let side = vinyl_radius * 1.95 * cover_anim_scale;
+            let sq = Rect::from_center_size(disc_rect.center(), Vec2::splat(side));
+            if snap.is_playing && !snap.settings.reduced_motion {
+                let glow_r = sq.expand(6.0 + breathe * 6.0);
+                ui.painter().rect_filled(glow_r, CornerRadius::same(24), with_alpha(halo_color, (26.0 + breathe * 24.0) as u8));
+            }
             paint_rounded_cover(ui.painter(), sq, 18.0, cover_tex, pal.card, pal.text_secondary);
         } else {
-            paint_spinning_vinyl(ui.painter(), disc_rect.center(), vinyl_radius, self.vinyl_angle, cover_tex, halo_color, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
+            paint_spinning_vinyl(ui.painter(), disc_rect.center(), vinyl_radius * cover_anim_scale, self.vinyl_angle, cover_tex, halo_color, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
         }
         if (now_s as f64) < self.heart_pop_until {
             let rem = ((self.heart_pop_until - now_s as f64) / 0.85).clamp(0.0, 1.0) as f32;
@@ -10844,9 +10935,26 @@ impl FrfNativeApp {
         let pct = if live_d > 0.0 { (display_time / live_d).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::click_and_drag());
         let cy = bar_rect.center().y;
-        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(bar_rect.left(), cy - 2.0), Pos2::new(bar_rect.right(), cy + 2.0)), CornerRadius::same(2), with_alpha(pal.text_primary, 38));
+        let bar_hov_t = ui.ctx().animate_bool(
+            Id::new(("seek_hov", tid, large)),
+            bar_resp.hovered() || bar_resp.dragged(),
+        );
+        let track_half_h = 2.0 + 1.1 * bar_hov_t;
+        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(bar_rect.left(), cy - track_half_h), Pos2::new(bar_rect.right(), cy + track_half_h)), CornerRadius::same(3), with_alpha(pal.text_primary, 38));
         let fill_x = bar_rect.left() + bar_rect.width() * pct;
-        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(bar_rect.left(), cy - 2.0), Pos2::new(fill_x, cy + 2.0)), CornerRadius::same(2), pal.highlight);
+        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(bar_rect.left(), cy - track_half_h), Pos2::new(fill_x, cy + track_half_h)), CornerRadius::same(3), pal.highlight);
+        if snap.is_playing && !snap.settings.reduced_motion && pct > 0.002 {
+            let now_bar = ui.input(|i| i.time) as f32;
+            let pulse = (now_bar * 3.4).sin() * 0.5 + 0.5;
+            ui.painter().circle_filled(
+                Pos2::new(fill_x, cy),
+                5.0 + pulse * 3.2 + bar_hov_t * 2.0,
+                with_alpha(pal.highlight, (42.0 + pulse * 44.0) as u8),
+            );
+            ui.painter().circle_filled(Pos2::new(fill_x, cy), 3.0 + bar_hov_t * 2.5, pal.highlight);
+        } else if bar_hov_t > 0.02 {
+            ui.painter().circle_filled(Pos2::new(fill_x, cy), 3.0 + bar_hov_t * 2.5, pal.highlight);
+        }
         // Visual A-B section loop overlay on seekbar
         if let Some((a_sec, b_opt)) = snap.ab_loop {
             if live_d > 0.0 {
@@ -10879,7 +10987,6 @@ impl FrfNativeApp {
             }
         }
         if bar_resp.hovered() || bar_resp.dragged() {
-            ui.painter().circle_filled(Pos2::new(fill_x, cy), 5.5, pal.highlight);
             if live_d > 0.0 && bar_rect.width() > 20.0 {
                 if let Some(ptr) = bar_resp
                     .hover_pos()
@@ -11718,11 +11825,28 @@ impl FrfNativeApp {
                 let vr = (col_w * 0.31).clamp(96.0, 156.0);
                 let (dr, dr_resp) = ui.allocate_exact_size(Vec2::new(col_w, vr * 2.12), Sense::click());
                 let halo = art_pal.map(|a| a.accent).unwrap_or(pal.highlight);
+                let cover_scale = if snap.settings.reduced_motion {
+                    1.0_f32
+                } else {
+                    let elapsed = (now_s as f64 - self.cover_pop_at).max(0.0) as f32;
+                    let pop_p = (elapsed / 0.32).clamp(0.0, 1.0);
+                    let pop_e = 1.0 - (1.0 - pop_p).powi(3);
+                    let lift = ctx.animate_bool(Id::new("exp_cover_play_lift"), snap.is_playing);
+                    (0.93 + 0.07 * pop_e) * (0.97 + 0.03 * lift)
+                };
                 if self.square_cover_art {
-                    let sq = Rect::from_center_size(dr.center(), Vec2::splat(vr * 1.95));
+                    let breathe = if snap.is_playing && !snap.settings.reduced_motion {
+                        (now_s * 2.2).sin() * 0.5 + 0.5
+                    } else {
+                        0.0
+                    };
+                    let sq = Rect::from_center_size(dr.center(), Vec2::splat(vr * 1.95 * cover_scale));
+                    if snap.is_playing && !snap.settings.reduced_motion {
+                        ui.painter().rect_filled(sq.expand(8.0 + breathe * 8.0), CornerRadius::same(28), with_alpha(halo, (24.0 + breathe * 26.0) as u8));
+                    }
                     paint_rounded_cover(ui.painter(), sq, 22.0, cover_tex, pal.card, pal.text_secondary);
                 } else {
-                    paint_spinning_vinyl(ui.painter(), dr.center(), vr, self.vinyl_angle, cover_tex, halo, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
+                    paint_spinning_vinyl(ui.painter(), dr.center(), vr * cover_scale, self.vinyl_angle, cover_tex, halo, pal.card, pal.primary, snap.is_playing, now_s * 2.2);
                 }
                 if (now_s as f64) < self.heart_pop_until {
                     let rem = ((self.heart_pop_until - now_s as f64) / 0.85).clamp(0.0, 1.0) as f32;
