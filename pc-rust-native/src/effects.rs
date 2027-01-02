@@ -741,6 +741,27 @@ pub fn paint_orbit_visualizer(
     }
 }
 
+fn run_hidden_powershell(script: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-STA",
+        "-Command",
+        script,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 pub fn run_win_open_audio_files() -> Vec<PathBuf> {
     let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -752,13 +773,10 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   $d.FileNames | ForEach-Object { Write-Output $_ }
 }
 "#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output();
-    let Ok(out) = out else {
+    let Some(stdout) = run_hidden_powershell(script) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    stdout
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
@@ -777,11 +795,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Write-Output $d.FileName
 }
 "#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -795,11 +809,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Write-Output $d.FileName
 }
 "#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -812,11 +822,7 @@ pub fn run_win_open_image_dialog(title: &str) -> Option<PathBuf> {
          $d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp|All Files|*.*'\n\
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
     );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(&script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -830,11 +836,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Write-Output $d.FileName
 }
 "#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -850,11 +852,7 @@ fn run_win_save_file_dialog(title: &str, filter: &str, default_name: &str) -> Op
          $d.FileName = '{safe_name}'\n\
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
     );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(&script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -880,11 +878,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Write-Output $d.FileName
 }
 "#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 
@@ -897,11 +891,7 @@ pub fn run_win_open_folder_dialog(title: &str) -> Option<PathBuf> {
          $d.ShowNewFolderButton = $false\n\
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
     );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = run_hidden_powershell(&script)?.trim().to_string();
     if s.is_empty() { None } else { Some(PathBuf::from(s)) }
 }
 

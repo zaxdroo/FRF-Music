@@ -44,7 +44,7 @@ use egui::{
     ViewportBuilder, ViewportCommand, ViewportId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,6 +271,7 @@ pub struct FrfNativeApp {
     search_mode: SearchMode,
     search_results: Arc<Mutex<FullSearchResults>>,
     searching: Arc<Mutex<bool>>,
+    search_gen: Arc<AtomicU64>,
     search_loading_more: Arc<Mutex<bool>>,
     search_playlists_loading_more: Arc<Mutex<bool>>,
     suggestions: Arc<Mutex<(String, Vec<String>)>>,
@@ -284,6 +285,7 @@ pub struct FrfNativeApp {
     active_artist: Option<String>,
     artist_cache: Arc<Mutex<HashMap<String, ArtistDetailData>>>,
     artist_loading: Arc<Mutex<bool>>,
+    artist_gen: Arc<AtomicU64>,
     collection: Option<CollectionKind>,
     remote_tracks: Arc<Mutex<HashMap<String, Vec<Track>>>>,
     remote_loading: Arc<Mutex<bool>>,
@@ -366,6 +368,8 @@ pub struct FrfNativeApp {
     pl_add_query: String,
     pl_add_results: Arc<Mutex<Vec<Track>>>,
     pl_add_searching: Arc<Mutex<bool>>,
+    pl_add_gen: Arc<AtomicU64>,
+    pl_add_searched_empty: Arc<Mutex<bool>>,
     pub(crate) pending_local_files: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
     yt_api_key_buf: String,
 
@@ -544,6 +548,7 @@ impl FrfNativeApp {
             search_mode: SearchMode::All,
             search_results: Arc::new(Mutex::new(FullSearchResults::default())),
             searching: Arc::new(Mutex::new(false)),
+            search_gen: Arc::new(AtomicU64::new(0)),
             search_loading_more: Arc::new(Mutex::new(false)),
             search_playlists_loading_more: Arc::new(Mutex::new(false)),
             suggestions: Arc::new(Mutex::new((String::new(), Vec::new()))),
@@ -555,6 +560,7 @@ impl FrfNativeApp {
             active_artist: None,
             artist_cache: Arc::new(Mutex::new(HashMap::new())),
             artist_loading: Arc::new(Mutex::new(false)),
+            artist_gen: Arc::new(AtomicU64::new(0)),
             collection: None,
             remote_tracks: Arc::new(Mutex::new(HashMap::new())),
             remote_loading: Arc::new(Mutex::new(false)),
@@ -637,6 +643,8 @@ impl FrfNativeApp {
             pl_add_query: String::new(),
             pl_add_results: Arc::new(Mutex::new(Vec::new())),
             pl_add_searching: Arc::new(Mutex::new(false)),
+            pl_add_gen: Arc::new(AtomicU64::new(0)),
+            pl_add_searched_empty: Arc::new(Mutex::new(false)),
             pending_local_files: Arc::new(Mutex::new(None)),
             yt_api_key_buf,
             vinyl_angle: 0.0,
@@ -755,6 +763,11 @@ impl FrfNativeApp {
         self.nav = NavSection::Library;
         self.coll_filter.clear();
         self.coll_search_open = false;
+        self.pl_add_query.clear();
+        self.pl_add_gen.fetch_add(1, Ordering::Relaxed);
+        self.pl_add_results.lock().unwrap().clear();
+        *self.pl_add_searching.lock().unwrap() = false;
+        *self.pl_add_searched_empty.lock().unwrap() = false;
     }
 
     pub(crate) fn open_album_collection(&mut self, album: &str, snap: &UiSnapshot) {
@@ -902,6 +915,7 @@ impl FrfNativeApp {
             return;
         }
         self.nav = NavSection::Search;
+        self.expanded_player = false;
         self.collection = None;
         self.active_artist = None;
         self.suggestions_open = false;
@@ -916,21 +930,29 @@ impl FrfNativeApp {
 
         *self.search_loading_more.lock().unwrap() = false;
         *self.search_playlists_loading_more.lock().unwrap() = false;
+        let my_gen = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
         if self.player.offline_only() {
             *self.searching.lock().unwrap() = false;
             *self.search_results.lock().unwrap() = FullSearchResults::default();
             self.search_mode = SearchMode::InLibrary;
             return;
         }
+        // Reset stuck offline-only library filter when running an online search.
+        if self.search_mode == SearchMode::InLibrary {
+            self.search_mode = SearchMode::All;
+        }
         *self.searching.lock().unwrap() = true;
         let p = self.player.clone();
         let out = self.search_results.clone();
         let flag = self.searching.clone();
+        let gen_ref = self.search_gen.clone();
         let egui_ctx = ctx.clone();
         self.player.runtime.spawn(async move {
             let res = p.youtube.search_all(&clean).await;
-            *out.lock().unwrap() = res;
-            *flag.lock().unwrap() = false;
+            if gen_ref.load(Ordering::Relaxed) == my_gen {
+                *out.lock().unwrap() = res;
+                *flag.lock().unwrap() = false;
+            }
             egui_ctx.request_repaint();
         });
     }
@@ -991,10 +1013,12 @@ impl FrfNativeApp {
             .get(&clean)
             .is_some_and(|d| !d.top_songs.is_empty());
         if !has_populated && !self.player.offline_only() {
+            let my_gen = self.artist_gen.fetch_add(1, Ordering::Relaxed) + 1;
             *self.artist_loading.lock().unwrap() = true;
             let p = self.player.clone();
             let cache = self.artist_cache.clone();
             let flag = self.artist_loading.clone();
+            let gen_ref = self.artist_gen.clone();
             let egui_ctx = ctx.clone();
             self.player.runtime.spawn(async move {
                 let detail = p
@@ -1010,9 +1034,14 @@ impl FrfNativeApp {
                     }
                     g.insert(clean, detail);
                 }
-                *flag.lock().unwrap() = false;
+                if gen_ref.load(Ordering::Relaxed) == my_gen {
+                    *flag.lock().unwrap() = false;
+                }
                 egui_ctx.request_repaint();
             });
+        } else {
+            self.artist_gen.fetch_add(1, Ordering::Relaxed);
+            *self.artist_loading.lock().unwrap() = false;
         }
     }
 
@@ -1418,7 +1447,8 @@ impl FrfNativeApp {
                     self.show_toast(format!("Bookmarked {}", bm.label), now_drop);
                 }
             } else if s_key {
-                self.player.toggle_shuffle();
+                let msg = self.player.cycle_shuffle_mode();
+                self.show_toast(msg, now_drop);
             } else if r_key {
                 self.player.toggle_repeat_mode();
             } else if l_key {
@@ -2713,10 +2743,15 @@ impl FrfNativeApp {
                                         close_menu = true;
                                     }
                                     if !songs.is_empty() && context_menu_row(ui, "cm_pl_shuf", Icon::Shuffle, "Shuffle", false, pal).clicked() {
-                                        if !snap.is_shuffle {
+                                        if !snap.is_shuffle || snap.is_smart_shuffle {
                                             self.player.toggle_shuffle();
                                         }
                                         self.player.play_queue(songs.clone(), 0);
+                                        close_menu = true;
+                                    }
+                                    if !songs.is_empty() && context_menu_row(ui, "cm_pl_smart_shuf", Icon::Shuffle, "✦ Smart Shuffle", snap.is_smart_shuffle, pal).clicked() {
+                                        self.player.play_smart_shuffle(songs.clone());
+                                        self.show_toast("Smart Shuffle on — adding suggested songs", now_s);
                                         close_menu = true;
                                     }
                                     if !songs.is_empty() && context_menu_row(ui, "cm_pl_q", Icon::ListPlus, "Add all to queue", false, pal).clicked() {
@@ -4252,7 +4287,7 @@ impl FrfNativeApp {
                         let t = ctx.input(|i| i.time);
                         self.last_suggest_at = Some(t);
                     }
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if (edit.lost_focus() || edit.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let q = self.search_input.clone();
                         self.trigger_search(&q, ctx);
                     }
@@ -5846,11 +5881,7 @@ impl FrfNativeApp {
                         cb.cmp(&ca)
                     }),
                 }
-                let active_q = if !self.coll_filter.trim().is_empty() {
-                    self.coll_filter.trim().to_ascii_lowercase()
-                } else {
-                    lib_q.clone()
-                };
+                let active_q = lib_q.clone();
                 if !active_q.is_empty() {
                     list.retain(|t| {
                         t.title.to_ascii_lowercase().contains(&active_q)
@@ -6625,7 +6656,7 @@ impl FrfNativeApp {
                     Icon::Shuffle,
                     38.0,
                     20.0,
-                    if snap.is_shuffle { pal.highlight } else { pal.text_primary },
+                    if snap.is_shuffle && !snap.is_smart_shuffle { pal.highlight } else { pal.text_primary },
                     pal.card,
                 )
                 .on_hover_text(if snap.is_shuffle { "Turn shuffle off" } else { "Shuffle play" })
@@ -6636,6 +6667,22 @@ impl FrfNativeApp {
                     if !snap.is_shuffle && !list.is_empty() {
                         self.player.play_queue(list.clone(), 0);
                     }
+                }
+                ui.add_space(10.0);
+                if pill_btn(ui, "✦ Smart Shuffle", snap.is_smart_shuffle, pal)
+                    .on_hover_text("Shuffle this playlist and automatically mix in suggested songs")
+                    .clicked()
+                    && !list.is_empty()
+                {
+                    self.player.play_smart_shuffle(list.clone());
+                    self.show_toast(
+                        if self.player.offline_only() {
+                            "Smart Shuffle on (offline — shuffling playlist only)"
+                        } else {
+                            "Smart Shuffle on — adding suggested songs"
+                        },
+                        now_s as f64,
+                    );
                 }
                 ui.add_space(14.0);
                 if icon_btn(ui, "coll_queue_all", Icon::ListPlus, 38.0, 20.0, pal.text_primary, pal.card)
@@ -7231,19 +7278,27 @@ impl FrfNativeApp {
                                 .hint_text("Search YouTube Music to add songs...")
                                 .desired_width(280.0),
                         );
-                        let run_q = (q_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        let run_q = ((q_resp.lost_focus() || q_resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             || pill_btn(ui, "Search", !self.pl_add_query.trim().is_empty(), pal).clicked();
                         if run_q && !self.pl_add_query.trim().is_empty() {
                             let q = self.pl_add_query.trim().to_string();
+                            let my_gen = self.pl_add_gen.fetch_add(1, Ordering::Relaxed) + 1;
                             let p = self.player.clone();
                             let res_arc = self.pl_add_results.clone();
                             let busy_arc = self.pl_add_searching.clone();
+                            let empty_arc = self.pl_add_searched_empty.clone();
+                            let gen_ref = self.pl_add_gen.clone();
                             let egui_ctx = ctx.clone();
                             *busy_arc.lock().unwrap() = true;
+                            *empty_arc.lock().unwrap() = false;
                             self.player.runtime.spawn(async move {
                                 let hits = p.youtube.search_songs(&q).await;
-                                *res_arc.lock().unwrap() = hits.into_iter().take(8).collect();
-                                *busy_arc.lock().unwrap() = false;
+                                if gen_ref.load(Ordering::Relaxed) == my_gen {
+                                    let out: Vec<Track> = hits.into_iter().take(8).collect();
+                                    *empty_arc.lock().unwrap() = out.is_empty();
+                                    *res_arc.lock().unwrap() = out;
+                                    *busy_arc.lock().unwrap() = false;
+                                }
                                 egui_ctx.request_repaint();
                             });
                         }
@@ -7252,6 +7307,10 @@ impl FrfNativeApp {
                         }
                     });
                     let add_hits = self.pl_add_results.lock().unwrap().clone();
+                    if add_hits.is_empty() && !*self.pl_add_searching.lock().unwrap() && *self.pl_add_searched_empty.lock().unwrap() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("No matching songs found.").size(12.0).color(pal.text_secondary));
+                    }
                     if !add_hits.is_empty() {
                         ui.add_space(6.0);
                         for (hi, ht) in add_hits.iter().enumerate() {
@@ -7300,6 +7359,24 @@ impl FrfNativeApp {
                             let btn_lbl = if sug_list.is_some() { "Refresh" } else { "Load Suggestions" };
                             if !loading_sug && pill_btn(ui, btn_lbl, false, pal).clicked() {
                                 self.fetch_playlist_suggestions(pid, &raw_list, ctx);
+                            }
+                            if let Some(ref sugs) = sug_list {
+                                if !sugs.is_empty() {
+                                    ui.add_space(6.0);
+                                    if pill_btn(ui, "+ Add all", false, pal).clicked() {
+                                        let mut added = 0usize;
+                                        for st in sugs {
+                                            if !raw_list.iter().any(|x| x.id == st.id) {
+                                                self.player.add_track_to_playlist(pid, st);
+                                                added += 1;
+                                            }
+                                        }
+                                        self.show_toast(
+                                            if added > 0 { format!("Added {added} suggested songs") } else { "All suggested songs already added".into() },
+                                            now_s as f64,
+                                        );
+                                    }
+                                }
                             }
                         });
                     });
@@ -10467,8 +10544,35 @@ impl FrfNativeApp {
         let lead = ((ui.available_width() - group_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(lead);
-            if icon_btn(ui, ("tr_shuf", tid, large), Icon::Shuffle, 30.0, 16.0, if snap.is_shuffle { pal.highlight } else { pal.text_secondary }, pal.card).on_hover_text(if snap.is_shuffle { "Shuffle is on" } else { "Shuffle is off" }).clicked() {
-                self.player.toggle_shuffle();
+            let shuf_tip = if snap.is_smart_shuffle {
+                "Smart Shuffle is on (click to turn off)"
+            } else if snap.is_shuffle {
+                "Shuffle is on (click for Smart Shuffle)"
+            } else {
+                "Shuffle is off (click for Shuffle)"
+            };
+            let shuf_resp = icon_btn(
+                ui,
+                ("tr_shuf", tid, large),
+                Icon::Shuffle,
+                30.0,
+                16.0,
+                if snap.is_shuffle { pal.highlight } else { pal.text_secondary },
+                pal.card,
+            )
+            .on_hover_text(shuf_tip);
+            if snap.is_smart_shuffle {
+                ui.painter().text(
+                    Pos2::new(shuf_resp.rect.right() - 4.0, shuf_resp.rect.top() + 5.0),
+                    egui::Align2::CENTER_CENTER,
+                    "✦",
+                    egui::FontId::proportional(9.5),
+                    pal.highlight,
+                );
+            }
+            if shuf_resp.clicked() {
+                let msg = self.player.cycle_shuffle_mode();
+                self.show_toast(msg, ui.input(|i| i.time));
             }
             if large {
                 ui.add_space(6.0);
@@ -10915,13 +11019,20 @@ impl FrfNativeApp {
                     let t_w = (click_area.right() - t_left - 4.0).max(50.0);
                     let t_col = if is_cur { pal.highlight } else { pal.text_primary };
                     let tg = elided_galley(ui.painter(), q_track.title.clone(), 13.0, t_col, t_w, 2);
-                    let ag = elided_galley(ui.painter(), q_track.artist.clone(), 11.5, pal.text_secondary, t_w, 1);
+                    let is_smart_sug = snap.smart_suggested_ids.contains(&q_track.id);
+                    let artist_line = if is_smart_sug {
+                        format!("✦ Suggested · {}", q_track.artist)
+                    } else {
+                        q_track.artist.clone()
+                    };
+                    let ag_col = if is_smart_sug { pal.highlight } else { pal.text_secondary };
+                    let ag = elided_galley(ui.painter(), artist_line, 11.5, ag_col, t_w, 1);
                     // Title and artist stay centred whether the title needs one line or two.
                     let top = r.top() + ((r.height() - tg.size().y - 16.0) * 0.5).max(2.0);
                     let t_clip = Rect::from_min_size(Pos2::new(t_left, top), Vec2::new(t_w, tg.size().y));
                     let a_clip = Rect::from_min_size(Pos2::new(t_left, t_clip.bottom()), Vec2::new(t_w, 16.0));
                     ui.painter().with_clip_rect(t_clip).galley(t_clip.left_top(), tg, t_col);
-                    ui.painter().with_clip_rect(a_clip).galley(a_clip.left_top(), ag, pal.text_secondary);
+                    ui.painter().with_clip_rect(a_clip).galley(a_clip.left_top(), ag, ag_col);
 
                     if self.queue_drag_idx.is_some() {
                         if first_vis_row.is_none() {

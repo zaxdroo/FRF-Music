@@ -8,7 +8,7 @@ use crate::native_downloads::DownloadManager;
 use crate::storage::{now_ms, Store};
 use crate::yt_native::YouTubeEngine;
 use egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -541,6 +541,8 @@ struct PlaybackState {
     duration_override: Option<f64>,
     repeat_mode: RepeatMode,
     is_shuffle: bool,
+    is_smart_shuffle: bool,
+    smart_suggested_ids: HashSet<String>,
     volume: f32,
     retried_track_id: Option<String>,
 }
@@ -573,6 +575,8 @@ pub struct UiSnapshot {
     pub volume: f32,
     pub repeat_mode: RepeatMode,
     pub is_shuffle: bool,
+    pub is_smart_shuffle: bool,
+    pub smart_suggested_ids: HashSet<String>,
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub favorites: Vec<String>,
@@ -620,6 +624,7 @@ pub struct NativePlayer {
     current_stream_expires_ms: AtomicU64,
     preloaded_stream_source: Mutex<Option<(String, String)>>,
     preloaded_stream_expires_ms: Mutex<Option<(String, u64)>>,
+    smart_shuffle_gen: AtomicU64,
 }
 
 impl NativePlayer {
@@ -713,6 +718,8 @@ impl NativePlayer {
                 duration_override: None,
                 repeat_mode: init_session.repeat_mode,
                 is_shuffle: init_session.is_shuffle,
+                is_smart_shuffle: false,
+                smart_suggested_ids: HashSet::new(),
                 volume: vol,
                 retried_track_id: None,
             },
@@ -736,6 +743,8 @@ impl NativePlayer {
                 duration_override: None,
                 repeat_mode: init_session.repeat_mode,
                 is_shuffle: init_session.is_shuffle,
+                is_smart_shuffle: false,
+                smart_suggested_ids: HashSet::new(),
                 volume: vol,
                 retried_track_id: None,
             }),
@@ -757,6 +766,7 @@ impl NativePlayer {
             current_stream_expires_ms: AtomicU64::new(0),
             preloaded_stream_source: Mutex::new(None),
             preloaded_stream_expires_ms: Mutex::new(None),
+            smart_shuffle_gen: AtomicU64::new(1),
         });
 
         let ev_ctrl = ctrl.clone();
@@ -1210,6 +1220,8 @@ impl NativePlayer {
             volume: st.volume,
             repeat_mode: st.repeat_mode,
             is_shuffle: st.is_shuffle,
+            is_smart_shuffle: st.is_smart_shuffle,
+            smart_suggested_ids: st.smart_suggested_ids.clone(),
             tracks: d.tracks.clone(),
             playlists: d.playlists.clone(),
             favorites: d.favorites.clone(),
@@ -1753,7 +1765,9 @@ impl NativePlayer {
             st.is_playing = true;
             st.is_resolving = true;
             st.retried_track_id = None;
+            st.smart_suggested_ids.clear();
         }
+        self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed);
         // Start playback FIRST (t = 0ms) before stats/session persistence!
         let started = self.start_playback_for(chosen.clone(), 0.0, true);
         if started {
@@ -2125,15 +2139,19 @@ impl NativePlayer {
                     }
                 }
                 found
-            } else if st.is_shuffle && len > 1 {
-                let mut seed = (now_ms() as usize) % len;
-                if seed == st.queue_index {
-                    seed = (seed + 1) % len;
-                }
-                Some(seed)
             } else if st.queue_index + 1 < len {
                 Some(st.queue_index + 1)
             } else if st.repeat_mode == RepeatMode::All {
+                if st.is_shuffle && len > 1 {
+                    let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
+                    let seed = now_ms() ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    shuffle_slice_seeded(&mut st.queue, seed);
+                    if let Some(cid) = cur_id {
+                        if st.queue[0].id == cid && len > 1 {
+                            st.queue.swap(0, 1);
+                        }
+                    }
+                }
                 Some(0)
             } else {
                 None
@@ -2338,10 +2356,188 @@ impl NativePlayer {
         {
             let mut st = self.state.lock().unwrap();
             st.is_shuffle = !st.is_shuffle;
+            if st.is_shuffle {
+                let qi = st.queue_index;
+                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+            } else {
+                st.is_smart_shuffle = false;
+                remove_smart_suggested_from_queue(&mut st);
+                self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.clear_preloaded_next_deck();
         self.persist_session();
         self.repaint();
+    }
+
+    /// Cycles Shuffle -> Smart Shuffle -> Off (Spotify-style 3-state shuffle button).
+    /// Returns a short user-facing status message for toast feedback.
+    pub fn cycle_shuffle_mode(self: &Arc<Self>) -> &'static str {
+        enum NextAction {
+            Off,
+            Shuffle,
+            Smart,
+        }
+        let action = {
+            let mut st = self.state.lock().unwrap();
+            if !st.is_shuffle {
+                st.is_shuffle = true;
+                st.is_smart_shuffle = false;
+                let qi = st.queue_index;
+                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+                NextAction::Shuffle
+            } else if !st.is_smart_shuffle {
+                st.is_smart_shuffle = true;
+                let qi = st.queue_index;
+                shuffle_upcoming_queue(&mut st.queue, qi, now_ms());
+                NextAction::Smart
+            } else {
+                st.is_shuffle = false;
+                st.is_smart_shuffle = false;
+                remove_smart_suggested_from_queue(&mut st);
+                self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed);
+                NextAction::Off
+            }
+        };
+        self.clear_preloaded_next_deck();
+        self.persist_session();
+        self.repaint();
+        match action {
+            NextAction::Off => "Shuffle off",
+            NextAction::Shuffle => "Shuffle on",
+            NextAction::Smart => {
+                self.inject_smart_suggestions_into_queue();
+                if self.offline_only() {
+                    "Smart Shuffle on (offline — shuffling queue only)"
+                } else {
+                    "Smart Shuffle on — adding suggested songs"
+                }
+            }
+        }
+    }
+
+    /// Shuffles `list` immediately, starts playback, and weaves related suggested tracks into
+    /// the upcoming queue in the background (deduplicated against the playlist).
+    pub fn play_smart_shuffle(self: &Arc<Self>, mut list: Vec<Track>) {
+        if list.is_empty() {
+            return;
+        }
+        let seed = now_ms()
+            ^ self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x517C_C1B7_2722_0A95);
+        shuffle_slice_seeded(&mut list, seed);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.is_shuffle = true;
+            st.is_smart_shuffle = true;
+            st.smart_suggested_ids.clear();
+        }
+        self.play_queue(list, 0);
+        self.inject_smart_suggestions_into_queue();
+    }
+
+    /// Fetches up to 3 seeds' worth of similar songs from YouTube Music and interleaves them
+    /// into the upcoming queue when Smart Shuffle is active.
+    pub fn inject_smart_suggestions_into_queue(self: &Arc<Self>) {
+        if self.offline_only() {
+            return;
+        }
+        let sgen = self.smart_shuffle_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (seeds, existing_ids, existing_keys) = {
+            let st = self.state.lock().unwrap();
+            if !st.is_smart_shuffle || st.queue.is_empty() {
+                return;
+            }
+            let yt_tracks: Vec<String> = st
+                .queue
+                .iter()
+                .filter_map(|t| t.youtube_id.clone())
+                .collect();
+            if yt_tracks.is_empty() {
+                return;
+            }
+            let mut picked: Vec<String> = Vec::new();
+            for idx in [0, yt_tracks.len() / 2, yt_tracks.len() - 1] {
+                let id = &yt_tracks[idx];
+                if !picked.contains(id) {
+                    picked.push(id.to_string());
+                }
+            }
+            let ids: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+            let keys: HashSet<String> = st
+                .queue
+                .iter()
+                .map(|t| format!("{}|{}", t.title.to_ascii_lowercase(), t.artist.to_ascii_lowercase()))
+                .collect();
+            (picked, ids, keys)
+        };
+
+        let p = self.clone();
+        self.runtime.spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for vid in seeds {
+                let yt = p.youtube.clone();
+                set.spawn(async move { yt.similar_songs(&vid).await });
+            }
+            let mut candidates = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok(list) = res {
+                    candidates.extend(list);
+                }
+            }
+            if p.smart_shuffle_gen.load(Ordering::Relaxed) != sgen || candidates.is_empty() {
+                return;
+            }
+            let mut seen_ids = existing_ids;
+            let mut seen_keys = existing_keys;
+            let mut fresh = Vec::new();
+            for t in candidates {
+                let key = format!("{}|{}", t.title.to_ascii_lowercase(), t.artist.to_ascii_lowercase());
+                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                    fresh.push(t);
+                }
+                if fresh.len() >= 14 {
+                    break;
+                }
+            }
+            if fresh.is_empty() {
+                return;
+            }
+            {
+                let mut d = p.store.data.write().unwrap();
+                for t in &fresh {
+                    d.track_store.insert(t.id.clone(), t.clone());
+                }
+            }
+            let changed = {
+                let mut st = p.state.lock().unwrap();
+                if !st.is_smart_shuffle || st.queue.is_empty() {
+                    false
+                } else {
+                    let cur = st.queue_index.min(st.queue.len() - 1);
+                    let head = st.queue[..=cur].to_vec();
+                    let upcoming = st.queue[cur + 1..].to_vec();
+                    let (mixed, added_ids) = interleave_smart_suggestions(&upcoming, &fresh, 2);
+                    if added_ids.is_empty() {
+                        false
+                    } else {
+                        for id in added_ids {
+                            st.smart_suggested_ids.insert(id);
+                        }
+                        let mut new_q = Vec::with_capacity(head.len() + mixed.len());
+                        new_q.extend(head);
+                        new_q.extend(mixed);
+                        st.queue = new_q;
+                        true
+                    }
+                }
+            };
+            if changed {
+                p.clear_preloaded_next_deck();
+                p.persist_session_async();
+                p.prefetch_next();
+                p.repaint();
+            }
+        });
     }
 
     pub fn add_to_queue(&self, track: Track) {
@@ -5446,6 +5642,36 @@ mod tests {
     }
 
     #[test]
+    fn smart_shuffle_interleaves_dedupes_and_shuffles_without_repeats() {
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artist: format!("Artist {id}"),
+            album: String::new(),
+            duration: 180.0,
+            url: String::new(),
+            cover_url: None,
+            is_local: Some(false),
+            is_you_tube: Some(true),
+            youtube_id: Some(id.into()),
+            genre: None,
+            added_at: 0,
+        };
+        let mut deck: Vec<Track> = (0..8).map(|i| mk(&format!("p{i}"))).collect();
+        shuffle_slice_seeded(&mut deck, 42);
+        assert_eq!(deck.len(), 8);
+        let uniq: HashSet<&str> = deck.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(uniq.len(), 8);
+
+        let upcoming: Vec<Track> = (1..=5).map(|i| mk(&format!("u{i}"))).collect();
+        let suggested = vec![mk("u2"), mk("s1"), mk("s2"), mk("s3")];
+        let (mixed, added) = interleave_smart_suggestions(&upcoming, &suggested, 2);
+        let ids: Vec<&str> = mixed.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "u2", "s1", "u3", "u4", "s2", "u5"]);
+        assert_eq!(added, vec!["s1".to_string(), "s2".to_string()]);
+    }
+
+    #[test]
     fn extract_url_expire_and_upsert_imported_playlist_dedupe() {
         assert_eq!(
             extract_url_expire_ms(
@@ -6157,6 +6383,91 @@ pub fn step_ab_loop(
         Some((tid, _, Some(_))) if tid == track_id => None,
         _ => Some((track_id.to_string(), pos_sec, None)),
     }
+}
+
+fn shuffle_slice_seeded<T>(items: &mut [T], seed: u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut state = seed ^ 0xA076_1D64_78BD_642F;
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+fn shuffle_upcoming_queue(queue: &mut [Track], cur_idx: usize, seed: u64) {
+    let start = cur_idx.saturating_add(1);
+    if start < queue.len() {
+        shuffle_slice_seeded(&mut queue[start..], seed);
+    }
+}
+
+fn remove_smart_suggested_from_queue(st: &mut PlaybackState) {
+    if st.smart_suggested_ids.is_empty() {
+        return;
+    }
+    let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
+    let injected = std::mem::take(&mut st.smart_suggested_ids);
+    let keep_len_before = st.queue.len();
+    st.queue.retain(|t| {
+        if cur_id.as_deref() == Some(t.id.as_str()) {
+            true
+        } else {
+            !injected.contains(&t.id)
+        }
+    });
+    if st.queue.len() != keep_len_before {
+        if let Some(cid) = cur_id {
+            if let Some(new_idx) = st.queue.iter().position(|t| t.id == cid) {
+                st.queue_index = new_idx;
+            }
+        }
+        if !st.queue.is_empty() {
+            st.queue_index = st.queue_index.min(st.queue.len() - 1);
+        } else {
+            st.queue_index = 0;
+        }
+    }
+}
+
+/// Weaves suggested tracks into `upcoming` (1 suggestion after every `interval` playlist tracks)
+/// while deduplicating by track ID and normalized title/artist.
+fn interleave_smart_suggestions(
+    upcoming: &[Track],
+    suggested: &[Track],
+    interval: usize,
+) -> (Vec<Track>, Vec<String>) {
+    let step = interval.max(1);
+    let mut out = Vec::with_capacity(upcoming.len() + suggested.len());
+    let mut added_ids = Vec::new();
+    let mut seen_ids: HashSet<String> = upcoming.iter().map(|t| t.id.clone()).collect();
+    let mut sug_iter = suggested.iter().filter(|t| seen_ids.insert(t.id.clone()));
+
+    if upcoming.is_empty() {
+        for s in sug_iter {
+            added_ids.push(s.id.clone());
+            out.push(s.clone());
+        }
+        return (out, added_ids);
+    }
+
+    for (i, track) in upcoming.iter().enumerate() {
+        out.push(track.clone());
+        if (i + 1) % step == 0 {
+            if let Some(s) = sug_iter.next() {
+                added_ids.push(s.id.clone());
+                out.push(s.clone());
+            }
+        }
+    }
+    (out, added_ids)
 }
 
 pub fn extract_url_expire_ms(url: &str) -> u64 {
